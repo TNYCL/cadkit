@@ -75,6 +75,15 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- DGN V8 text payloads, V8 text tag values and V8 string linkages (`fe ff`) starting with a
+  UTF-16 byte-order mark decode as UTF-16 (LE / BE) when the rest is clean UTF-16 (even
+  length, at most one trailing NUL, no lone surrogate, no control character but tab/CR/LF);
+  text payloads used to come out as `ÿþ` followed by mojibake. Anything else still decodes as
+  8-bit code page text.
+- DGN V7 text, V8 text payloads, V8 text tag values and V8 string linkages starting with a
+  UTF-8 byte-order mark `ef bb bf` followed by valid UTF-8 decode as UTF-8 instead of `ï»¿`
+  plus mojibake. V7 tag values are not covered. New `StringEncoding` variants `Utf8`
+  (`"utf-8"` in props) and `Utf16Be` (`"utf-16be"`) report them.
 - `cadkit-wasm`: passing a value of the wrong type where a string is expected
   (`doc.toDxf(123)`) trapped the module; byte inputs accept `ArrayBuffer`, typed arrays and
   `DataView`.

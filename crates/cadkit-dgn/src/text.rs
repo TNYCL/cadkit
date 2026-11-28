@@ -3,10 +3,14 @@
 //! Observed encodings (see `docs/dgn/FORMAT_NOTES.md`, "Strings"):
 //! - `ff fd` prefix: UTF-16LE follows (V8 string linkages, V7 multibyte text).
 //! - `ff fe 01 00` prefix: 8-bit text in the file / element code page follows (V8 text).
-//! - `ff fe` followed by anything else, in V8 string linkages only: a UTF-16LE byte-order
+//! - `ff fe` followed by anything else, in V8 string linkages: a UTF-16LE byte-order
 //!   mark, UTF-16LE text follows ([`decode_linkage_string`]).
-//! - otherwise: 8-bit text in the code page (no UTF-8 sniffing: MicroStation stores
-//!   locale code page text, and guessing UTF-8 would mis-decode valid code page bytes).
+//! - `ff fe` / `fe ff` in text payloads: a UTF-16LE / UTF-16BE byte-order mark, honored
+//!   only when the rest is clean UTF-16 ([`decode_dgn_string`]).
+//! - `ef bb bf` followed by valid UTF-8: a UTF-8 byte-order mark.
+//! - otherwise: 8-bit text in the code page. An explicit BOM is a marker; text without
+//!   one is never sniffed (MicroStation stores locale code page text, and guessing UTF-8
+//!   would mis-decode valid code page bytes).
 
 use cadkit_core::text::OemCodepage;
 use encoding_rs::Encoding;
@@ -49,13 +53,16 @@ impl TextDecoder {
 /// How a string was stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringEncoding {
-    /// UTF-16LE after the `ff fd` marker (or, in V8 string linkages, after an `ff fe`
-    /// byte-order mark).
+    /// UTF-16LE after the `ff fd` marker or an `ff fe` byte-order mark.
     Utf16,
     /// `ff fe 01 00` marker followed by 8-bit code page text.
     MarkedCodePage,
     /// Plain 8-bit code page text (ASCII-only text also lands here).
     CodePage,
+    /// `ef bb bf` byte-order mark followed by UTF-8.
+    Utf8,
+    /// `fe ff` byte-order mark followed by UTF-16BE.
+    Utf16Be,
 }
 
 impl StringEncoding {
@@ -65,6 +72,8 @@ impl StringEncoding {
             Self::Utf16 => "utf-16le",
             Self::MarkedCodePage => "marked-codepage",
             Self::CodePage => "codepage",
+            Self::Utf8 => "utf-8",
+            Self::Utf16Be => "utf-16be",
         }
     }
 }
@@ -160,6 +169,51 @@ fn utf16_after_bom(bytes: &[u8]) -> Option<&[u8]> {
     (!rest.starts_with(&[0x01, 0x00])).then_some(rest)
 }
 
+/// Text after a UTF-16 BOM, only when clean: code page text may start with `ÿþ` too.
+fn strict_utf16_after_bom(bytes: &[u8]) -> Option<(String, StringEncoding)> {
+    let (rest, le) = if let Some(r) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        (r, true)
+    } else {
+        (bytes.strip_prefix(&[0xfe, 0xff])?, false)
+    };
+    let (chunks, odd) = rest.as_chunks::<2>();
+    if !odd.is_empty() {
+        return None;
+    }
+    let mut units: Vec<u16> = chunks
+        .iter()
+        .map(|&c| {
+            if le {
+                u16::from_le_bytes(c)
+            } else {
+                u16::from_be_bytes(c)
+            }
+        })
+        .collect();
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    let s = String::from_utf16(&units).ok()?;
+    (!s.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')))
+    .then_some((
+        s,
+        if le {
+            StringEncoding::Utf16
+        } else {
+            StringEncoding::Utf16Be
+        },
+    ))
+}
+
+fn utf8_after_bom(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf])?;
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    std::str::from_utf8(rest.get(..end)?)
+        .ok()
+        .map(str::to_owned)
+}
+
 /// Decodes a V8 string linkage payload (level, model, cell and tag set names, unit
 /// labels, file names): the markers of [`decode_dgn_string`], and `ff fe` + UTF-16LE
 /// (a byte-order mark) for writers that store names that way (reported in
@@ -174,7 +228,8 @@ pub(crate) fn decode_linkage_string(
     decode_dgn_string(bytes, enc)
 }
 
-/// Decodes a DGN string payload, honoring the `ff fd` / `ff fe 01 00` markers.
+/// Decodes a DGN string payload, honoring the `ff fd` / `ff fe 01 00` markers and strict
+/// UTF-16 / UTF-8 byte-order marks.
 pub(crate) fn decode_dgn_string(
     bytes: &[u8],
     enc: impl Into<TextDecoder>,
@@ -185,6 +240,12 @@ pub(crate) fn decode_dgn_string(
     }
     if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe, 0x01, 0x00]) {
         return (decode_8bit(rest, enc), StringEncoding::MarkedCodePage);
+    }
+    if let Some(decoded) = strict_utf16_after_bom(bytes) {
+        return decoded;
+    }
+    if let Some(s) = utf8_after_bom(bytes) {
+        return (s, StringEncoding::Utf8);
     }
     (decode_8bit(bytes, enc), StringEncoding::CodePage)
 }
@@ -198,6 +259,9 @@ pub(crate) fn decode_v7_text(
 ) -> (String, StringEncoding) {
     let enc = enc.into();
     let Some(rest) = bytes.strip_prefix(&[0xff, 0xfd]) else {
+        if let Some(s) = utf8_after_bom(bytes) {
+            return (s, StringEncoding::Utf8);
+        }
         return (decode_8bit(bytes, enc), StringEncoding::CodePage);
     };
     let mut out = Vec::with_capacity(rest.len());
@@ -314,8 +378,11 @@ mod tests {
             decode_linkage_string(&marked, w1252),
             ("myTéxt".to_string(), StringEncoding::MarkedCodePage)
         );
-        // Text element payloads keep the documented markers only: no BOM rule there.
-        assert_eq!(decode_dgn_string(&bom("AB"), w1252).0, "ÿþA");
+        // Text payloads honor a BOM only when the rest is clean UTF-16.
+        assert_eq!(
+            decode_dgn_string(&bom("AB"), w1252),
+            ("AB".to_string(), StringEncoding::Utf16)
+        );
         // Truncated input: a lone BOM, an odd unit, a cut `ff fe 01`.
         assert_eq!(decode_linkage_string(&[0xff, 0xfe], w1252).0, "");
         assert_eq!(
@@ -377,5 +444,56 @@ mod tests {
         let enc = encoding_for(Some("windows-1252"));
         let b = [0xff, 0xfd, b'A', 0, b'B', 0, 0, 0];
         assert_eq!(decode_v7_text(&b, enc).0, "AB");
+    }
+
+    #[test]
+    fn text_payload_byte_order_marks() {
+        let w = encoding_for(None);
+        let mut le = bom("Đồi\tA");
+        le.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            decode_dgn_string(&le, w),
+            ("Đồi\tA".to_string(), StringEncoding::Utf16)
+        );
+        let mut be = vec![0xfe, 0xff];
+        for u in "Đồi".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(
+            decode_dgn_string(&be, w),
+            ("Đồi".to_string(), StringEncoding::Utf16Be)
+        );
+        assert_eq!(decode_linkage_string(&be, w).1, StringEncoding::Utf16Be);
+        for bad in [
+            &[0xff, 0xfe, b'A', 0, b'B'][..],
+            &[0xff, 0xfe, 0x00, 0xd8, b'A', 0],
+            &[0xff, 0xfe, 0x07, 0, b'A', 0],
+            &[0xff, 0xfe, b'A', 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(
+                decode_dgn_string(bad, w),
+                (decode_8bit(bad, w), StringEncoding::CodePage)
+            );
+        }
+        let mut u8b = vec![0xef, 0xbb, 0xbf];
+        u8b.extend_from_slice("Đồi".as_bytes());
+        u8b.push(0);
+        assert_eq!(
+            decode_dgn_string(&u8b, w),
+            ("Đồi".to_string(), StringEncoding::Utf8)
+        );
+        assert_eq!(
+            decode_v7_text(&u8b, w),
+            ("Đồi".to_string(), StringEncoding::Utf8)
+        );
+        let bad8 = [0xef, 0xbb, 0xbf, 0xc3, 0x28];
+        assert_eq!(
+            decode_dgn_string(&bad8, w),
+            ("ï»¿Ã(".to_string(), StringEncoding::CodePage)
+        );
+        assert_eq!(
+            decode_dgn_string(&[0xd0, 0xe5], w),
+            ("Ðå".to_string(), StringEncoding::CodePage)
+        );
     }
 }

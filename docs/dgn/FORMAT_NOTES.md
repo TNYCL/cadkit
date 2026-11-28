@@ -773,11 +773,11 @@ Precedence per string kind (`text.rs`; issue #26):
 
 | String kind | Rules, first match wins |
 |---|---|
-| V8 string linkages `0x56D2` (level, model, cell, shared cell and tag set names, descriptions, unit labels, raster file names and paths) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit text; `ff fe` + anything else → UTF-16LE after a byte-order mark; else 8-bit. UTF-16 stops at the first NUL unit, an odd trailing byte is ignored |
-| V8 text payloads (17) and text tag values (37) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit; else 8-bit (no byte-order-mark rule: none was seen) |
+| V8 string linkages `0x56D2` (level, model, cell, shared cell and tag set names, descriptions, unit labels, raster file names and paths) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit text; `ff fe` + anything else → UTF-16LE after a byte-order mark (UTF-16 stops at the first NUL unit, an odd trailing byte is ignored); then the `fe ff` and `ef bb bf` rules of V8 text payloads; else 8-bit |
+| V8 text payloads (17) and text tag values (37) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit; `ff fe` / `fe ff` → UTF-16LE / UTF-16BE only if the rest has even length, at most one trailing NUL unit, no lone surrogate and no control character but tab/CR/LF; `ef bb bf` + valid UTF-8 (to the first NUL) → UTF-8; else 8-bit. An explicit byte-order mark is a marker, not sniffing: text without one is never guessed |
 | UTF-16 fields without a marker: model index names and descriptions, font table names | UTF-16LE; a leading `ff fe` byte-order mark is dropped |
 | Tag set definition strings (type 39 / V7 66 body) | `ff fd` → UTF-16LE to the NUL unit; else NUL-terminated 8-bit (unchanged) |
-| V7 text | `ff fd` → 16-bit units as GDAL dgnlib reads them; else 8-bit (unchanged) |
+| V7 text | `ff fd` → 16-bit units as GDAL dgnlib reads them; `ef bb bf` + valid UTF-8 → UTF-8; else 8-bit |
 
 `ff fe 01 00` keeps its meaning in string linkages too: ezdgn documents it on MicroStation
 CONNECT unit labels and cell names. Read as UTF-16 after a byte-order mark it would start
