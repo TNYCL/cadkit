@@ -599,6 +599,11 @@ impl Mapper {
             ElementData::LineString { points } => polyline(points, xf, false),
             ElementData::Shape { points } => polyline(points, xf, true),
             ElementData::Curve { points } => curve(points, xf),
+            // MicroStation exports a note dimension as a LEADER through its points (oracle B5).
+            ElementData::NoteDimension { points } => EntityKind::Leader {
+                vertices: points.iter().map(|p| xf.pt(*p)).collect(),
+                arrowhead: true,
+            },
             ElementData::BSplinePoles { points } if node.children.is_empty() => {
                 EntityKind::Spline {
                     degree: 3.min(points.len().saturating_sub(1)) as u32,
@@ -1303,6 +1308,16 @@ fn linkage_props(el: &Element, pal: &[[u8; 3]; 256], p: &mut Props) {
                     let rgb = (i64::from(r) << 16) | (i64::from(g) << 8) | i64::from(b);
                     p.insert("dgn.fill_rgb".into(), Value::Int(rgb));
                 }
+            }
+            // No `dgn.fill_rgb`: the drawn colour is in the keys, whose byte order is unproven.
+            LinkageData::GradientFill { color, keys } => {
+                p.insert("dgn.fill_color".into(), Value::Int(i64::from(*color)));
+                let keys = keys.iter().map(|(pos, rgb)| {
+                    let mut k = vec![Value::Float(*pos)];
+                    k.extend(rgb.iter().map(|c| Value::Int(i64::from(*c))));
+                    Value::List(k)
+                });
+                p.insert("dgn.fill_gradient".into(), Value::List(keys.collect()));
             }
             LinkageData::AssocId(id) => {
                 p.insert("dgn.assoc_id".into(), Value::Int(i64::from(*id)));
@@ -2123,6 +2138,35 @@ mod tests {
     }
 
     #[test]
+    fn note_dimensions_become_leaders_from_the_arrow_end() {
+        let mut m = Mapper::new(true, 64);
+        let xf = Xf {
+            origin: [-1000.0, -2000.0, 0.0],
+            scale: 0.001,
+        };
+        let header = ElementHeader {
+            type_code: 33,
+            has_display_header: true,
+            color: 3,
+            ..ElementHeader::default()
+        };
+        let dim = ElementData::NoteDimension {
+            points: vec![[0.0, 0.0, 0.0], [2000.0, 1000.0, 0.0]],
+        };
+        let e = m
+            .entity(&[item(header, dim)], &Node::leaf(0), &xf, 0)
+            .unwrap();
+        assert_eq!(
+            e.kind,
+            EntityKind::Leader {
+                vertices: vec![Point3::new(1.0, 2.0, 0.0), Point3::new(3.0, 3.0, 0.0)],
+                arrowhead: true,
+            }
+        );
+        assert_eq!(e.props.get("dgn.type"), Some(&Value::Int(33)));
+    }
+
+    #[test]
     fn v8_property_bit_0x0080_hides_graphics() {
         let header = |properties: u32| ElementHeader {
             type_code: 3,
@@ -2358,6 +2402,51 @@ mod tests {
         linkage_props(&el, &pal, &mut p);
         assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(300)));
         assert!(!p.contains_key("dgn.fill_rgb"));
+        el.linkages[0].data = LinkageData::GradientFill {
+            color: 0,
+            keys: vec![(0.0, [0, 0, 255])],
+        };
+        let mut p = Props::new();
+        linkage_props(&el, &pal, &mut p);
+        assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(0)));
+        assert!(!p.contains_key("dgn.fill_rgb"));
+        assert_eq!(
+            p.get("dgn.fill_gradient"),
+            Some(&Value::List(vec![Value::List(vec![
+                Value::Float(0.0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(255),
+            ])]))
+        );
+    }
+
+    #[test]
+    fn by_level_and_by_cell_fills_keep_their_index_without_rgb() {
+        let mut m = Mapper::new(false, 64);
+        for color in [0xffff_ffff_u32, 0xffff_fffe] {
+            let mut bytes = vec![0x07, 0x10, 0x41, 0x00, 8, 0, 0, 0];
+            bytes.extend_from_slice(&color.to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            let header = ElementHeader {
+                type_code: 6,
+                has_display_header: true,
+                ..ElementHeader::default()
+            };
+            let mut it = item(header, ElementData::Unknown);
+            it.el.linkages = linkage::parse(&bytes, 0, true, encoding_rs::WINDOWS_1252);
+            let e = m.base(
+                &it,
+                EntityKind::Unknown {
+                    type_name: "test".into(),
+                },
+            );
+            assert_eq!(
+                e.props.get("dgn.fill_color"),
+                Some(&Value::Int(i64::from(color)))
+            );
+            assert!(!e.props.contains_key("dgn.fill_rgb"));
+        }
     }
 
     #[test]

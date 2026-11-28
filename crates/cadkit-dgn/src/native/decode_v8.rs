@@ -32,6 +32,14 @@ pub(crate) const DEP_TAG_TARGET: u16 = 0x2710;
 /// Table numbers (the level slot of type 95/96 elements).
 pub(crate) const TABLE_LEVELS: u32 = 1;
 pub(crate) const TABLE_FONTS: u32 = 2;
+/// Dimension type byte of a type-33 element and its value for a note (leader) dimension
+/// (MicroStation `msdDimTypeNote`; FORMAT_NOTES, "Note dimension").
+const DIM_TYPE_OFFSET: usize = 0x85;
+const DIM_TYPE_NOTE: u8 = 53;
+/// Note dimension point count (`u8`) and first 48-byte point record.
+const DIM_POINT_COUNT: usize = 0x87;
+const DIM_POINTS: usize = 0x130;
+const DIM_POINT_STRIDE: usize = 0x30;
 
 /// Element types without the standard 0x68-byte display header.
 fn has_display_header(t: u16) -> bool {
@@ -145,6 +153,7 @@ pub(crate) fn decode_with(raw: &RawElement, enc: TextDecoder, limits: &Limits) -
         28 => Ok(ElementData::BSplineWeights {
             values: d.scalars(),
         }),
+        33 if !raw.is_complex_header() => Ok(d.note_dimension().unwrap_or(ElementData::Unknown)),
         34 => d.cell().map(ElementData::SharedCellDefinition),
         35 => d.cell().map(ElementData::SharedCellInstance),
         37 => d.tag(&linkages).map(ElementData::Tag),
@@ -454,6 +463,27 @@ impl Decoder<'_> {
             num_poles: le::u32_at(self.b, 0x70).unwrap_or(0),
             num_knots: le::u32_at(self.b, 0x74).unwrap_or(0),
         })
+    }
+
+    /// A type-33 note dimension (leader): `None` unless the type byte says note and every
+    /// point record fits before the attribute offset. Points are 3 doubles even in 2D files.
+    fn note_dimension(&self) -> Option<ElementData> {
+        if le::u8_at(self.b, DIM_TYPE_OFFSET)? != DIM_TYPE_NOTE {
+            return None;
+        }
+        // The attribute offset must lie inside the element, or `b` is the clamped whole.
+        let attr = le::u32_at(self.whole, 0x08)? as usize;
+        if attr.checked_mul(2)? > self.whole.len() {
+            return None;
+        }
+        let count = usize::from(le::u8_at(self.b, DIM_POINT_COUNT)?);
+        if count < 2 || count.checked_sub(1)? * DIM_POINT_STRIDE + DIM_POINTS + 24 > self.b.len() {
+            return None;
+        }
+        let points = (0..count)
+            .map(|i| le::f64s::<3>(self.b, DIM_POINTS + i * DIM_POINT_STRIDE))
+            .collect::<Option<Vec<_>>>()?;
+        Some(ElementData::NoteDimension { points })
     }
 
     /// Knot / weight vectors: doubles after the 0x20-byte identification prefix
@@ -997,5 +1027,49 @@ pub(crate) mod tests {
         }
         let e = decode(&raw(element(3, &[1, 2, 3], &[])), enc(), &lim());
         assert!(!e.header.has_display_header);
+    }
+
+    fn note_dim(dim_type: u8, count: u8, len: usize) -> Vec<u8> {
+        let mut body = header(9, 0x7fc, 0, 0);
+        body.resize(len - 0x0c, 0);
+        body[DIM_TYPE_OFFSET - 0x0c] = dim_type;
+        body[DIM_POINT_COUNT - 0x0c] = count;
+        for (i, p) in [[1000.0, 2000.0, 0.0], [3000.0, 5000.0, 0.0]]
+            .iter()
+            .enumerate()
+        {
+            let o = DIM_POINTS + DIM_POINT_STRIDE * i - 0x0c;
+            if o + 24 <= body.len() {
+                body[o..o + 24].copy_from_slice(&f64s(p));
+            }
+        }
+        element(0x21, &body, &[])
+    }
+
+    #[test]
+    fn decodes_note_dimension_points_and_rejects_bad_layouts() {
+        let e = decode(&raw(note_dim(53, 2, 400)), enc(), &lim());
+        assert_eq!(
+            e.data,
+            ElementData::NoteDimension {
+                points: vec![[1000.0, 2000.0, 0.0], [3000.0, 5000.0, 0.0]]
+            }
+        );
+        // Other dimension types, a third point past the end, too few points, or an
+        // attribute offset beyond the element stay Unknown.
+        for bytes in [
+            note_dim(1, 2, 400),
+            note_dim(53, 3, 400),
+            note_dim(53, 1, 400),
+            note_dim(53, 2, 0x170),
+        ] {
+            let e = decode(&raw(bytes), enc(), &lim());
+            assert_eq!(e.data, ElementData::Unknown);
+            assert!(e.problem.is_none());
+        }
+        let mut bytes = note_dim(53, 2, 400);
+        bytes[8..12].copy_from_slice(&1000u32.to_le_bytes());
+        let e = decode(&raw(bytes), enc(), &lim());
+        assert_eq!(e.data, ElementData::Unknown);
     }
 }

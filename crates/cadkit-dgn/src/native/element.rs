@@ -438,6 +438,11 @@ pub enum ElementData {
         /// Font name.
         name: String,
     },
+    /// Type 33 note dimension (leader); the note text is a separate text node.
+    NoteDimension {
+        /// Points from the arrow end, in UOR (3 doubles even in 2D files).
+        points: Vec<UorPoint>,
+    },
     /// Not decoded; see the raw bytes.
     Unknown,
 }

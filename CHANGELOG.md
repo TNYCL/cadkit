@@ -75,6 +75,14 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- DGN V8 note dimensions (type 33, dimension type 53) are read as `Leader` entities through
+  their stored points from the arrow end, so DXF output has a LEADER for each, as
+  MicroStation's export does. Other dimension types stay Unknown. The native API gains
+  `ElementData::NoteDimension`: exhaustive matches on `ElementData` need a new arm.
+- DGN V8 fill linkages are read by kind and mode (`+4` / `+6`): only kind 8 mode 0 is a
+  solid fill colour; gradient fills (kind 8 mode 1) keep their keys in `dgn.fill_gradient`
+  and give no `dgn.fill_rgb`; kind 9 linkages no longer produce fill props. The native API
+  gains `LinkageData::GradientFill`: exhaustive matches on `LinkageData` need a new arm.
 - DGN ellipses (15) with property bit `0x8000` are holes (`dgn.hole`), so a hole ellipse in
   a cell cuts its filled solids in DXF output. Fill HATCHes have a normal with `z >= 0`,
   and an arc-less filled complex shape off the XY plane gets its own plane.

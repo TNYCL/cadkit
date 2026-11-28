@@ -236,7 +236,7 @@ records); own structural counts.
 |---|---|---|
 | `0x0800` | selects the record's point layout: set = 3D (3 doubles per point, quaternion), clear = 2D (2 doubles, angle), whatever the model header's 2D flag says | set on every private record; all 1,061,848 private lines, line strings and shapes have the 3D layout, the 27,751 of the 11 models flagged 2D included; public: Water's 66,053 records (2D model) have the 3D layout and test_dgnv8's 17 records without the bit the 2D layout in a 3D model; no counter-example. The writer sets it from the model dimension |
 | `0x8000` | `dgn.hole` on shapes (6), complex shapes (14) and ellipses (15) only | graphic pages: one cell header (2) and one shape (6) in the private corpus, two of each in test_dgnv8 (oracle: the shape is a hole ring in a cell); ellipses in cells with a filled shape, which MicroStation draws as holes; shared cell definitions (`Dgn^Nm`): 107,730 nested cell headers and 2,835 ellipses carry it, without a filled sibling. A cell header is no hole, so the bit becomes `dgn.hole` only where a hole ring can be; elsewhere it stays in `dgn.properties` |
-| `0x0080` | `Entity::visible = false` on V8 graphics (issue #25) | TreeText's 13,808 hidden tags, all with an empty range; no other record of the public or private corpus. That graphics other than tags are hidden by it rests on the external report (issue #25) only; see "Hidden graphics" |
+| `0x0080` | `Entity::visible = false` on V8 graphics (issue #25) | TreeText's 13,808 hidden tags, all with an empty range; MicroStation oracle: three type-17 texts (two in one private 2D file, one in another; properties `0x4681` / `0x0680`, at the global origin) carry it and MicroStation's own DXF export omits them, while every other text is exported. The DXF writer keeps them as TEXT with code 60 = 1 |
 | `0x0200`, `0x0400` | kept raw | private: 1,339,377 / 1,315,435 records; related to the type-word flags `0x0080` / `0x0040` but not one to one; meaning unknown |
 | `0x1000` | kept raw; a text with it gets no range-derived length | private: 20,304 records — every shape with a fill linkage `0x0041` (20,163), 39 shapes without one and 102 texts, 101 of whose ranges are the square origin ± L (L the stored length), not the text box; public: 85,580 records and TreeText's 13,808 tags. Meaning not established |
 | `0x4000` | kept raw | private 1, public 2 |
@@ -272,6 +272,7 @@ store 3 doubles and a quaternion `(w, x, y, z)`. All coordinates are UOR doubles
 | 95 table entry, table 2 (font) | `0x28` u32 font number, `0x2C` u16 name bytes, `0x2E` UTF-16 name | test_dgnv8 ("Arial" = 1024) |
 | 5 color table (level slot 1) | `0x20` u16 screen flag, `0x22` 256 RGB triples, first = color 255 (V7 order assumed), then u16 length + table file name | private sample (layout of the triples inferred from the trailing name) |
 | 36 | multi-line (assumed); not decoded → Unknown. One sample only (test_dgnv8, ODA, 296 bytes, property `0x0800`): `0x7C` u16 1, `0x7E` u16 3, `0xF8` f64 1.0, `0x100` 3 doubles (0, 10000, 20000) UOR — the oracle's `LINESTRING Z (0 1 2)` (one point); a hint, not a layout | oracle shows a 1-point line string |
+| 33 dimension | Only note dimensions (leaders) are decoded: `0x04` u32 size in words (220 for 2 points, 244 for 3), `0x08` u32 attribute offset in words (200 / 224), `0x85` u8 dimension type (53 = note, MicroStation `msdDimTypeNote`), `0x87` u8 point count, `0x130 + 0x30 × i` point i as 3 doubles (UOR, also in 2D files; the 48-byte record's other fields are unknown). Point 1 is the arrow end. Mapped to `EntityKind::Leader` (arrowhead) through the points in order when the type is 53, the count is ≥ 2 and every point is finite and lies before the attribute offset, which must lie inside the element; anything else stays Unknown. The note text is a separate text node | MicroStation oracle B5: all 98 type-33 elements of one private 2D file are note dimensions (90 with 2 points, 8 with 3); its DXF export writes one LEADER per element with exactly these points (cadkit matches all 98 within 1e-9 m). Other dimension types are not in any sample |
 | 66 (`Dgn~Mh`) | model header, below | all |
 
 ### Level entry symbology
@@ -760,9 +761,9 @@ components), which the DXF writer uses for the fill boundary only.
 - **Hidden graphics** (issue #25): a V8 element with a display header and
   property bit `0x0080` maps with `Entity::visible = false` (the raw word stays in
   `dgn.properties`). The bit marks hidden tags in TreeText (13,808 of 13,808), and the
-  report states that other DGN readers do not draw graphics carrying it; no graphic
-  element of the public or private corpus has it, so the change is verified on synthetic
-  records only. It applies to every display-header element alike: raster frames, cell and
+  report states that other DGN readers do not draw graphics carrying it; MicroStation's
+  DXF export omits the three hidden texts of the private samples (oracle, "Property
+  word"). It applies to every display-header element alike: raster frames, cell and
   complex headers (their children keep their own bits; an invisible group hides them in
   renderers that skip invisible entities) and standalone tags. V7 is unchanged: GDAL
   dgnlib's property flags (`DGNPF_*`) give `0x0080` no meaning. The writer sets the bit
@@ -909,20 +910,20 @@ the observation each needs.
 5. **Storage vs master unit**: `0xE0` is used as UOR per master (matches the oracle);
    `0xE8`/`0xF0` might be a storage unit definition — irrelevant while both are 1/1, as in
    all 570 V8 files. Settled by: a file whose storage unit differs from its master unit.
-6. **Type 33 dimensions, 36 multi-lines, 26/28 V8 knots and weights, 18/19 bodies**: left
-   Unknown / unverified. The private graphic pages hold only types 2, 3, 4, 6, 14, 15, 17, 37
-   and 94, all decoded. Type 36 has one degenerate public sample (one point, see the element
-   table). Settled by: files with dimensions, multi-lines, non-uniform or rational B-splines
-   and 18/19 headers.
+6. **Type 33 dimensions other than notes (53), 36 multi-lines, 26/28 V8 knots and weights,
+   18/19 bodies**: left Unknown / unverified. Note dimensions are read as leaders. The
+   private graphic pages hold only types 2, 3, 4, 6, 14, 15, 17, 37 and 94, all decoded.
+   Type 36 has one degenerate public sample (one point, see the element table). Settled by:
+   files with other dimension types, multi-lines, non-uniform or rational B-splines and
+   18/19 headers.
 7. **V7 tag targets**: not attached. GDAL dgnlib reads only the set number (68), tag number
    (72), type (74), length (150) and value (154) of a tag element and has no reader or
    writer code for the tag-to-element association; no public V7 sample contains tags and the
    private corpus has no V7 file. Settled by: a V7 file with tags attached to elements.
 8. **Hidden flag** `0x0080`: on tags inferred from one file (TreeText, 13,808 tags with an
-   empty range); on other graphics taken from issue #25 (reported externally with counts; no
-   record outside TreeText's tags carries the bit in the public or private corpus). V7's bit
-   `0x0080` stays uninterpreted. Settled by: a file with a hidden graphic element that is not
-   a tag.
+   empty range); on other graphics from issue #25 and three hidden texts of two private
+   files that MicroStation's DXF export omits (oracle). V7's bit `0x0080` stays
+   uninterpreted. Open: hidden graphics other than texts and tags.
 9. **Text length estimate**: V7 rotated text and V8 text without a stored length and without
    a usable range (rotated, bit `0x1000`, range not at the origin) use `characters ×
    character width`, which is exact only for fixed-pitch fonts (MicroStation's stored
