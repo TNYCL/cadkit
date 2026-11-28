@@ -155,7 +155,12 @@ linetypes, text styles and dimension styles that are referenced but undefined ar
 * **Spaces** — `Model`s of kind `Model` after the first, and every `Layout`/`Sheet`, become layouts. A document
   without layouts gets an empty `Layout1`.
 * **Groups** are flattened (children are written in place); the group name goes to XDATA
-  `CADKIT_GROUP` (`1000 name`) on each child. `Group.origin` is dropped.
+  `CADKIT_GROUP` (`1000 name`) on each child. `Group.origin` is dropped. A `ComplexChain` / `ComplexShape`
+  group whose children (lines, polylines, circular arcs and ellipses, nested complex groups) meet end to end
+  within 1e-3 of the group's size is written as one polyline (LWPOLYLINE; POLYLINE on R12 or when not flat;
+  closed for a shape, arcs as bulges, direction
+  inferred from the meeting endpoints) with the group's own layer and symbology; a gap, a spline, a
+  non-circular ellipse, another child kind or bulged parts off one plane keep the flattened output.
 * **Unknown** entities are skipped with a `dxf.write.skipped` warning, except `dxf.ATTDEF` which is rebuilt from
   its props. INSERTs of undefined blocks, VIEWPORTs outside paper space, empty polylines and unusable
   splines/hatches are skipped with a warning.

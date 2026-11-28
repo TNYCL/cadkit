@@ -8,6 +8,7 @@ use cadkit_core::{
     Props, VAlign, Value as MValue, Vec3, Vertex,
 };
 
+use super::complex::chain_complex;
 use super::curves::{MAX_DEGREE, clamped_knots, ellipse_points, spline_points};
 use super::out::Out;
 use super::{Writer, clean_name};
@@ -251,7 +252,7 @@ fn ext(out: &mut Out, ocs: &Ocs) {
     }
 }
 
-fn same_z(points: &[Point3]) -> bool {
+pub(super) fn same_z(points: &[Point3]) -> bool {
     match points.first() {
         Some(f) => points.iter().all(|p| (p.z - f.z).abs() < 1e-9),
         None => true,
@@ -990,6 +991,11 @@ impl Writer<'_> {
                     return;
                 }
                 let label = name.as_deref().or(group);
+                if let Some(chain) = chain_complex(e) {
+                    self.polyline(out, e, &a, &chain.vertices, chain.closed, chain.normal);
+                    self.xdata(out, &e.props, label);
+                    return;
+                }
                 for c in children {
                     self.write_entity(out, c, owner, paper, label, depth + 1);
                 }

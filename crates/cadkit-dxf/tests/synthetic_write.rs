@@ -747,7 +747,7 @@ fn groups_are_flattened_with_their_name_in_xdata() {
         children: vec![child2.clone()],
     });
     let group = Entity::new(EntityKind::Group {
-        group_kind: GroupKind::ComplexChain,
+        group_kind: GroupKind::Cell,
         name: Some("Outer".into()),
         origin: Some(p(0.0, 0.0, 0.0)),
         children: vec![child1.clone(), nested],
@@ -772,6 +772,288 @@ fn groups_are_flattened_with_their_name_in_xdata() {
         };
         assert_eq!(name(&list[0]), Some(Value::Text("Outer".into())), "{v:?}");
         assert_eq!(name(&list[1]), Some(Value::Text("Inner".into())), "{v:?}");
+    }
+}
+
+fn complex(kind: GroupKind, children: Vec<Entity>) -> Entity {
+    Entity::new(EntityKind::Group {
+        group_kind: kind,
+        name: None,
+        origin: None,
+        children,
+    })
+}
+
+fn line(a: Point3, b: Point3) -> Entity {
+    Entity::new(EntityKind::Line { start: a, end: b })
+}
+
+fn arc(center: Point3, start: f64, end: f64, normal: Vec3) -> Entity {
+    Entity::new(EntityKind::Arc {
+        center,
+        radius: 1.0,
+        start_angle: start,
+        end_angle: end,
+        normal,
+    })
+}
+
+fn written(group: Entity, v: DxfVersion) -> Vec<Entity> {
+    let mut doc = Document::default();
+    doc.models
+        .push(Model::new("Model", ModelKind::Model).with_entities(vec![group]));
+    let text = cadkit_dxf::write(&doc, v).unwrap();
+    read(text.as_bytes()).models.remove(0).entities
+}
+
+fn one_polyline(list: &[Entity]) -> (Vec<(f64, f64, f64)>, bool) {
+    assert_eq!(list.len(), 1, "{list:?}");
+    let EntityKind::Polyline {
+        vertices, closed, ..
+    } = &list[0].kind
+    else {
+        panic!("not a polyline: {:?}", list[0].kind);
+    };
+    let pts = vertices
+        .iter()
+        .map(|v| (v.position.x, v.position.y, v.bulge))
+        .collect();
+    (pts, *closed)
+}
+
+fn assert_path(got: &[(f64, f64, f64)], want: &[(f64, f64, f64)]) {
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(
+            (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9 && (g.2 - w.2).abs() < 1e-9,
+            "{got:?} != {want:?}"
+        );
+    }
+}
+
+#[test]
+fn complex_chain_is_one_bulged_polyline_with_the_header_symbology() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let mut bent = Vertex::at(p(2.0, 3.0, 0.0));
+    bent.bulge = 0.5;
+    let mut chain = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+            arc(p(1.0, 1.0, 0.0), -FRAC_PI_2, 0.0, Vec3::Z),
+            Entity::new(EntityKind::Polyline {
+                vertices: vec![
+                    Vertex::at(p(2.0, 1.0, 0.0)),
+                    bent,
+                    Vertex::at(p(4.0, 3.0, 0.0)),
+                ],
+                closed: false,
+                normal: Vec3::Z,
+            }),
+        ],
+    );
+    chain.layer = Some("Header".into());
+    chain.color = Color::aci(3);
+    if let EntityKind::Group { children, .. } = &mut chain.kind {
+        for c in children {
+            c.layer = Some("Child".into());
+            c.color = Color::aci(1);
+        }
+    }
+    let b = (PI / 8.0).tan();
+    for v in ALL {
+        let list = written(chain.clone(), v);
+        let (pts, closed) = one_polyline(&list);
+        assert!(!closed, "{v:?}");
+        assert_path(
+            &pts,
+            &[
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, b),
+                (2.0, 1.0, 0.0),
+                (2.0, 3.0, 0.5),
+                (4.0, 3.0, 0.0),
+            ],
+        );
+        assert_eq!(list[0].layer.as_deref(), Some("Header"), "{v:?}");
+        assert_eq!(list[0].color, Color::aci(3), "{v:?}");
+    }
+}
+
+#[test]
+fn complex_shape_with_a_reversed_arc_is_closed_with_a_clockwise_bulge() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let reversed_about_up = arc(p(2.0, 1.0, 0.0), -FRAC_PI_2, FRAC_PI_2, Vec3::Z);
+    let forward_about_down = arc(
+        p(2.0, 1.0, 0.0),
+        FRAC_PI_2,
+        3.0 * FRAC_PI_2,
+        Vec3::new(0.0, 0.0, -1.0),
+    );
+    for stored in [reversed_about_up, forward_about_down] {
+        let shape = complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(0.0, 0.0, 0.0), p(0.0, 2.0, 0.0)),
+                line(p(0.0, 2.0, 0.0), p(2.0, 2.0, 0.0)),
+                stored,
+                line(p(2.0, 0.0, 0.0), p(0.0, 0.0, 0.0)),
+            ],
+        );
+        let (pts, closed) = one_polyline(&written(shape, DxfVersion::R2013));
+        assert!(closed);
+        let b = -(PI / 4.0).tan();
+        assert_path(
+            &pts,
+            &[
+                (0.0, 0.0, 0.0),
+                (0.0, 2.0, 0.0),
+                (2.0, 2.0, b),
+                (2.0, 0.0, 0.0),
+            ],
+        );
+    }
+}
+
+#[test]
+fn nested_complex_chain_is_merged() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let inner = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(2.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+            arc(p(2.0, 1.0, 0.0), -FRAC_PI_2, 0.0, Vec3::Z),
+        ],
+    );
+    let chain = complex(
+        GroupKind::ComplexChain,
+        vec![line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)), inner],
+    );
+    let (pts, closed) = one_polyline(&written(chain, DxfVersion::R2013));
+    assert!(!closed);
+    let b = (PI / 8.0).tan();
+    assert_path(
+        &pts,
+        &[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (2.0, 0.0, b),
+            (3.0, 1.0, 0.0),
+        ],
+    );
+}
+
+#[test]
+fn complex_shape_keeps_a_segment_shorter_than_the_joint_tolerance() {
+    let shape = complex(
+        GroupKind::ComplexShape,
+        vec![
+            line(p(0.0, 0.0, 0.0), p(3.0, 0.0, 0.0)),
+            line(p(3.0, 0.0004, 0.0), p(3.0, 0.0, 0.0)),
+            line(p(3.0, 0.0004, 0.0), p(3.0, 3.0, 0.0)),
+            line(p(3.0, 3.0, 0.0), p(0.0, 3.0, 0.0)),
+            line(p(0.0, 3.0, 0.0), p(0.0, 0.0, 0.0)),
+        ],
+    );
+    let (pts, closed) = one_polyline(&written(shape, DxfVersion::R2013));
+    assert!(closed);
+    assert_path(
+        &pts,
+        &[
+            (0.0, 0.0, 0.0),
+            (3.0, 0.0, 0.0),
+            (3.0, 0.0004, 0.0),
+            (3.0, 3.0, 0.0),
+            (0.0, 3.0, 0.0),
+        ],
+    );
+}
+
+#[test]
+fn bulged_complex_chain_off_its_plane_keeps_its_children() {
+    use std::f64::consts::FRAC_PI_2;
+    let chain = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(0.0, 0.0, 0.001), p(1.0, 0.0, 0.0)),
+            arc(p(1.0, 1.0, 0.0), -FRAC_PI_2, 0.0, Vec3::Z),
+        ],
+    );
+    let list = written(chain, DxfVersion::R2013);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(matches!(list[1].kind, EntityKind::Arc { .. }));
+}
+
+#[test]
+fn circular_ellipse_and_long_arc_children_become_bulges() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let ellipse = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+            Entity::new(EntityKind::Ellipse {
+                center: p(1.0, 1.0, 0.0),
+                major_axis: Vec3::new(0.0, -1.0, 0.0),
+                ratio: 1.0,
+                start_param: 0.0,
+                end_param: FRAC_PI_2,
+                normal: Vec3::Z,
+            }),
+        ],
+    );
+    let (pts, _) = one_polyline(&written(ellipse, DxfVersion::R2013));
+    let b = (PI / 8.0).tan();
+    assert_path(&pts, &[(0.0, 0.0, 0.0), (1.0, 0.0, b), (2.0, 1.0, 0.0)]);
+
+    let long = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+            arc(p(1.0, 1.0, 0.0), -FRAC_PI_2, PI, Vec3::Z),
+        ],
+    );
+    let (pts, _) = one_polyline(&written(long, DxfVersion::R2013));
+    let b = (3.0 * PI / 16.0).tan();
+    let mid = 1.0 + FRAC_PI_4.cos();
+    assert_path(
+        &pts,
+        &[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, b),
+            (mid, mid, b),
+            (0.0, 1.0, 0.0),
+        ],
+    );
+}
+
+#[test]
+fn complex_chain_with_a_gap_or_a_spline_keeps_its_children() {
+    let gap = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+            line(p(1.5, 0.0, 0.0), p(2.0, 0.0, 0.0)),
+        ],
+    );
+    let spline = complex(
+        GroupKind::ComplexChain,
+        vec![
+            line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+            Entity::new(EntityKind::Spline {
+                degree: 2,
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                control_points: vec![p(1.0, 0.0, 0.0), p(2.0, 1.0, 0.0), p(3.0, 0.0, 0.0)],
+                weights: vec![],
+                fit_points: vec![],
+                closed: false,
+            }),
+        ],
+    );
+    for (group, second) in [(gap, "Line"), (spline, "Spline")] {
+        let list = written(group, DxfVersion::R2013);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(matches!(list[0].kind, EntityKind::Line { .. }));
+        assert_eq!(type_name(&list[1]), second);
     }
 }
 

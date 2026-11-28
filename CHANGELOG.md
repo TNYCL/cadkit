@@ -75,6 +75,10 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- DXF writer: DGN complex chains and shapes whose parts meet end to end (within 1e-3 of the
+  group's size) are written as one LWPOLYLINE (closed for shapes, arcs as bulges, the
+  header's layer and symbology) instead of one entity per part; groups with real gaps,
+  splines, non-circular ellipses or bulged parts off one plane keep the per-part output.
 - DGN V8: the model global origin is read from the model header at `0x70` (was `0xC8`,
   zero in every sample); files with a non-zero global origin now map to MicroStation's
   coordinates (for example shifted by (500000, 1000000) m).

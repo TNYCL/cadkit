@@ -6,6 +6,7 @@
 //! space. The structure follows what AutoCAD-compatible readers expect (cross-checked against
 //! files produced by ezdxf, MIT); see `docs/dxf/NOTES.md`.
 
+mod complex;
 mod curves;
 mod entities;
 mod out;
