@@ -266,9 +266,9 @@ store 3 doubles and a quaternion `(w, x, y, z)`. All coordinates are UOR doubles
 | 94 raster frame | see [Raster attachments](#raster-attachments) | private corpus (2,029 frames) |
 | 90, 91, 92, 93 raster attachment (control) | see [Raster attachments](#raster-attachments) | private corpus |
 | 96 table header | `0x0C` table number (1 levels, 2 fonts, 4 level filters, …), `0x20` u32 entry count | all V8 samples |
-| 95 table entry, table 1 (level) | `0x20` u32 level id (what elements store at `0x0C`), `0x24` u32 parent (`ffffffff` none), `0x28` u32 flags (raw), `0x5C` u32 level code (240-byte entries), name = string linkage 1, description = 2 | test_dgnv8 ("Default" = 64), TreeText (2 levels), private (370) |
+| 95 table entry, table 1 (level) | `0x20` u32 level id (what elements store at `0x0C`), `0x24` u32 parent (`ffffffff` none), `0x28` u32 flags (raw in `dgn.level_flags`; `0x00200000` displayed → `Layer.visible`, `0x40000000` frozen → `Layer.frozen`, `0x00400000` plottable → `Layer.plottable`, locking sets `0x10100000` → `Layer.locked` from `0x10000000`; per-view level display is not in the table), `0x5C` u32 level code (240-byte entries), name = string linkage 1, description = 2 | test_dgnv8 ("Default" = 64), TreeText (2 levels), private (370); flags: MicroStation oracle B1 (one level toggled per save, flag diff) |
 | Level code (`0x5C`) | The number users see for a level, independent of the id: one 0 per table (on "Default"), the nonzero codes of a table are distinct (918 of 918 tables), a level name found in two or more files carries the same code in 717 of 721 cases but the same id in only 57, and code equals id in 561 of 205,849 entries. The writer gives a new level the next code above the table's highest | private structural count |
-| Second level table | Most private 3D files (261/293; plans 3/274) hold a second type-96 table-1 header in a later `Dgn^Nm` page with its own type-95 entries whose level ids repeat ids of the first table (1–9 and 64). Elements carry the id only; a reader that lets the later entry win shows them on the second table's level. The writer keeps the first definition of an id, renumbers later ones above the highest id and keeps one header; since 0.3.5 the later tables' entries follow the first table's last entry on its page, and the XAttributes of the dropped headers are dropped | private structural count |
+| Second level table | Most private 3D files (261/293; plans 3/274) hold a second type-96 table-1 header in a later `Dgn^Nm` page with its own type-95 entries whose level ids repeat ids of the first table (1-9 and 64). Elements carry the id only. MicroStation shows the first entry of an id (name and on/frozen/plot flags); ids that first appear after the table starts repeating do not exist in MicroStation and no element of the samples uses them (oracle B2). The reader keeps one layer per id from its first entry and drops a late-only id unless an element references it (then its first entry). The writer keeps the first definition of an id, renumbers later ones above the highest id and keeps one header; since 0.3.5 the later tables' entries follow the first table's last entry on its page, and the XAttributes of the dropped headers are dropped | private structural count; MicroStation oracle B2 |
 | 95 table entry, table 2 (font) | `0x28` u32 font number, `0x2C` u16 name bytes, `0x2E` UTF-16 name | test_dgnv8 ("Arial" = 1024) |
 | 5 color table (level slot 1) | `0x20` u16 screen flag, `0x22` 256 RGB triples, first = color 255 (V7 order assumed), then u16 length + table file name | private sample (layout of the triples inferred from the trailing name) |
 | 36 | multi-line (assumed); not decoded → Unknown. One sample only (test_dgnv8, ODA, 296 bytes, property `0x0800`): `0x7C` u16 1, `0x7E` u16 3, `0xF8` f64 1.0, `0x100` 3 doubles (0, 10000, 20000) UOR — the oracle's `LINESTRING Z (0 1 2)` (one point); a hint, not a layout | oracle shows a 1-point line string |
@@ -295,8 +295,8 @@ The reader gives every layer from such an entry `Layer.color` (palette color of 
 index 0 included: index 0 is a color like any other) and the props `dgn.color_index`,
 `dgn.level_weight_raw` and `dgn.level_style_raw`; it sets no `Layer.lineweight` or
 `Layer.linetype` and does not use the layer's `dgn.weight` / `dgn.style`, which the writer
-interprets. Through the reader's own level mapping (a level id defined by two tables takes the
-later entry's name, open question 15) 813 of the 854 by-level colored elements are on a layer
+interprets. Through the reader's level mapping as it was then (a level id defined by two tables
+took the later entry's name; since oracle B2 the first entry wins) 813 of the 854 by-level colored elements were on a layer
 with a nonzero color index. 104-byte entries (all three public V8 samples) are unchanged: their
 symbology fields are not located (`0x3C`, `0x4C` and `0x5C` are 1 on the used level and 0 on
 "Default"), and their layers keep `Color::ByLayer`.
@@ -853,17 +853,14 @@ An external pass with the acceptance kit settles several of these for the applic
 used; [ACCEPTANCE.md](ACCEPTANCE.md#7-open-questions-this-pass-can-settle) lists which and
 the observation each needs.
 
-1. **Level flags and level symbology.** Flags (`0x28` of level entries) are not decoded;
-   layers are reported visible, unfrozen, unlocked, with the raw value in
-   `dgn.level_flags`. Observed: test_dgnv8 "Default" (used) `0x02600002`; TreeText and Water
-   "Default" (unused) `0x026F0002` and the used level `0x02670002`; private corpus (202,506
-   distinct level ids): `0x026F0006` (202,185), `0x02670006` (315), `0x02600006` (4),
-   `0x03600006` (2), and bit `0x00080000` is set on 99.75 % of the used and 99.90 % of the
-   unused levels — no bit separates an observable state. Symbology: the color index of
+1. **Level symbology.** Flags (`0x28` of level entries) are decoded since MicroStation oracle
+   B1 (see the level entry row): `0x00200000` on, `0x40000000` frozen, `0x00400000`
+   plottable; locking sets both `0x10000000` and `0x00100000` and the reader takes
+   `0x10000000` (which of the two MicroStation tests alone is not known); the raw value stays in
+   `dgn.level_flags`. Symbology: the color index of
    240-byte entries is located (`0x48`, [Level entry symbology](#level-entry-symbology));
    weight (`0x44`) and style (`0x40`) are weak and kept raw; the fields of 104-byte entries
-   (the layout of the three public samples) are not located. Settled by: a file saved with a
-   level switched off, frozen or locked next to the same file before; a file with a level
+   (the layout of the three public samples) are not located. Settled by: a file with a level
    whose weight and style are set to known nonzero values and elements that use them by
    level; a file with 104-byte level entries and a colored level.
 2. **B-spline "closed"**: both test_dgnv8 curves have `0x6C = 0x22` (bit `0x80` clear) and
@@ -927,13 +924,9 @@ the observation each needs.
 14. **Model header prefix dwords** `+4` and `+8`: non-zero in every private file and in
     TreeText, meaning unknown; the writer keeps the seed's values. The first dword's
     relation to the page count is an observation (see "Model header").
-15. **Repeated level ids**: 3,343 private level entries repeat the id of an entry of an
-    earlier level table (see "Second level table"), and 1,885 of them have a different
-    `0x48` color. The reader names
-    an element's layer after the later entry (and gives it that entry's color), the writer
-    keeps the first definition; which entry MicroStation shows is not known. Settled by: a
-    file where the two definitions differ, with MicroStation's display of an element on that
-    id.
+15. **Repeated level ids**: settled by MicroStation oracle B2: MicroStation shows the first
+    entry of a repeated id; the reader and the writer both keep the first definition (see
+    "Second level table").
 16. **Property bits** `0x0200`, `0x0400`, `0x1000`, `0x4000`: kept raw, meaning unknown
     (counts under "Property word"). Settled by: files saved before and after the
     corresponding edit (new / modified element, fill, …).

@@ -75,6 +75,11 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- DGN V8: a repeated level table gives one layer per level id from its first entry, as
+  MicroStation shows it; ids that only appear in later copies are dropped unless an element
+  uses them (no more `(id, n)` layer names).
+- DGN V8: level flags set the layer state: `0x00200000` on, `0x40000000` frozen,
+  `0x00400000` plottable, `0x10000000` locked (DXF LAYER codes 62 sign, 70, 290).
 - DXF writer: DGN complex chains and shapes whose parts meet end to end (within 1e-3 of the
   group's size) are written as one LWPOLYLINE (closed for shapes, arcs as bulges, the
   header's layer and symbology) instead of one entity per part; groups with real gaps,

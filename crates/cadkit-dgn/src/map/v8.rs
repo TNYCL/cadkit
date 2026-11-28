@@ -71,8 +71,18 @@ fn map_file(file: &V8File, options: &ReadOptions, enc: TextDecoder) -> Document 
         }
     }
     let mut layers = Vec::new();
+    // Levels first seen after the table starts repeating: MicroStation does not show them,
+    // so they become layers only if an element references them (FORMAT_NOTES, level table).
+    let mut late: HashMap<u32, Layer> = HashMap::new();
     let mut names: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut repeating = false;
     for (l, symbology) in &levels {
+        if !seen.insert(l.id) {
+            // First entry per id wins; later copies are ignored.
+            repeating = true;
+            continue;
+        }
         let name = crate::level_names::assign(l.name.as_deref(), l.id, &mut names);
         m.levels.insert(l.id, name.clone());
         let mut props = Props::new();
@@ -93,15 +103,25 @@ fn map_file(file: &V8File, options: &ReadOptions, enc: TextDecoder) -> Document 
                 Value::Int(i64::from(s.style_raw)),
             );
         }
-        layers.push({
+        let layer = {
             let mut layer = Layer::new(name).with_id(u64::from(l.id)).with_props(props);
+            layer.visible = l.flags & 0x0020_0000 != 0;
+            layer.frozen = l.flags & 0x4000_0000 != 0;
+            layer.plottable = l.flags & 0x0040_0000 != 0;
+            // Locking sets 0x1010_0000; 0x1000_0000 is taken as the lock bit.
+            layer.locked = l.flags & 0x1000_0000 != 0;
             layer.description = l.description.clone();
             // The palette (file color table) is complete here: tables were read above.
             if let Some(s) = symbology.filter(|s| s.color <= 255) {
                 layer.color = m.color(s.color);
             }
             layer
-        });
+        };
+        if repeating {
+            late.insert(l.id, layer);
+        } else {
+            layers.push(layer);
+        }
     }
 
     // Units come from the first model with a header; other models are rescaled into them.
@@ -339,9 +359,17 @@ fn map_file(file: &V8File, options: &ReadOptions, enc: TextDecoder) -> Document 
     }
 
     // Layers for levels referenced without a table entry.
-    let declared: HashSet<u32> = levels.iter().map(|(l, _)| l.id).collect();
+    let declared: HashSet<u32> = levels
+        .iter()
+        .map(|(l, _)| l.id)
+        .filter(|id| !late.contains_key(id))
+        .collect();
     for id in m.used_levels.clone() {
         if declared.contains(&id) {
+            continue;
+        }
+        if let Some(layer) = late.remove(&id) {
+            layers.push(layer);
             continue;
         }
         let name = m.level_name(id);
@@ -570,6 +598,11 @@ mod tests {
     }
 
     fn synthetic_v8() -> Vec<u8> {
+        synthetic_v8_levels(&[(5, 0, "Walls")])
+    }
+
+    /// `synthetic_v8` with the given level table entries `(id, flags, name)`.
+    fn synthetic_v8_levels(levels: &[(u32, u32, &str)]) -> Vec<u8> {
         // Model index with one model "Model A".
         let mut mix = Vec::new();
         for v in [0xaa00_ba11u32, 4, 1, 0] {
@@ -599,16 +632,20 @@ mod tests {
         links.extend(dependency(0x2710, 10, 10));
         let graphic = page(&[element(3, &line, &[]), element(37, &tag, &links)]);
 
-        // File-level tables: level table with "Walls" (id 5) and tag set "Room".
+        // File-level tables: level table (default "Walls", id 5) and tag set "Room".
         let table = element(0x2000_0060, &record(1, 30, &1u32.to_le_bytes()), &[]);
-        let mut lvl = 5u32.to_le_bytes().to_vec();
-        lvl.extend_from_slice(&u32::MAX.to_le_bytes());
-        lvl.resize(0x48, 0);
-        let level = element(
-            0x4000_005f,
-            &record(1, 31, &lvl),
-            &string_linkage(1, "Walls"),
-        );
+        let mut named_elements = vec![table];
+        for (k, (id, flags, name)) in levels.iter().enumerate() {
+            let mut lvl = id.to_le_bytes().to_vec();
+            lvl.extend_from_slice(&u32::MAX.to_le_bytes());
+            lvl.extend_from_slice(&flags.to_le_bytes());
+            lvl.resize(0x48, 0);
+            named_elements.push(element(
+                0x4000_005f,
+                &record(1, 31 + k as u64 * 100, &lvl),
+                &string_linkage(1, name),
+            ));
+        }
         let mut defs = Vec::new();
         defs.extend_from_slice(b"Number");
         defs.push(0);
@@ -628,7 +665,8 @@ mod tests {
             &record(0, 20, &set),
             &string_linkage(1, "Room"),
         );
-        let named = page(&[table, level, tagset]);
+        named_elements.push(tagset);
+        let named = page(&named_elements);
 
         let mut h = vec![0u8; 0x14];
         h.extend_from_slice(&zlib::compress(&[0u8; 64]));
@@ -675,6 +713,52 @@ mod tests {
             doc.layers
                 .iter()
                 .any(|l| l.name == "Walls" && l.id == Some(5))
+        );
+    }
+
+    fn layer_summary(doc: &cadkit_core::Document) -> Vec<(Option<u64>, String)> {
+        doc.layers.iter().map(|l| (l.id, l.name.clone())).collect()
+    }
+
+    #[test]
+    fn repeated_level_table_keeps_first_entry_and_drops_unused_late_ids() {
+        let bytes = synthetic_v8_levels(&[
+            (5, 0, "Walls"),
+            (6, 0, "Doors"),
+            (5, 0, "Walls copy"),
+            (6, 0, "Doors"),
+            (7, 0, "Late"),
+        ]);
+        let doc = crate::read(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(
+            layer_summary(&doc),
+            [(Some(5), "Walls".into()), (Some(6), "Doors".into())]
+        );
+        assert_eq!(doc.models[0].entities[0].layer.as_deref(), Some("Walls"));
+    }
+
+    #[test]
+    fn late_level_id_is_kept_when_used() {
+        let bytes = synthetic_v8_levels(&[(6, 0, "Doors"), (6, 0, "Doors"), (5, 0, "Walls")]);
+        let doc = crate::read(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(
+            layer_summary(&doc),
+            [(Some(6), "Doors".into()), (Some(5), "Walls".into())]
+        );
+        assert_eq!(doc.models[0].entities[0].layer.as_deref(), Some("Walls"));
+    }
+
+    #[test]
+    fn level_flags_map_to_layer_states() {
+        let bytes = synthetic_v8_levels(&[(5, 0x0060_0000, "On"), (6, 0x5010_0000, "Off")]);
+        let doc = crate::read(&bytes, &ReadOptions::default()).unwrap();
+        let on = &doc.layers[0];
+        assert!(on.visible && on.plottable && !on.frozen && !on.locked);
+        let off = &doc.layers[1];
+        assert!(!off.visible && !off.plottable && off.frozen && off.locked);
+        assert_eq!(
+            off.props.get("dgn.level_flags"),
+            Some(&cadkit_core::Value::Int(0x5010_0000))
         );
     }
 
