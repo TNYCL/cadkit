@@ -475,7 +475,7 @@ stream end (found by scanning, as ezdgn does).
 | `0x50`, `0x58` | f64 | master unit numerator / denominator (units per meter; m = 1/1) | m in all samples |
 | `0x60`, `0x68` | f64 | sub unit numerator / denominator (mm = 1000/1) | test_dgnv8 (mm), Safe (m = 1/1) |
 | `0x90` | 6 × i64 | model extents (UOR) | |
-| `0xC8` | 3 × f64 | global origin (UOR; 0 in all samples) | |
+| `0x70` | 3 × f64 | global origin (UOR) | MicroStation `ModelReference.GlobalOrigin` and its DXF export: (−5e8, −1e9, 0) in 7 private files with UOR/master 1000 (coordinates shift by (500000, 1000000) m), 0 in the other samples. Earlier versions read `0xC8`, which is 0 in every sample (meaning unknown) |
 | `0xE0` | f64 | UOR per master unit (10000 / 10) | oracle coordinates |
 | `0xE8`… | f64 | further unit data (1, 1, 1e7, …; not decoded) | |
 

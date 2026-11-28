@@ -219,7 +219,7 @@ pub struct ModelHeader {
     pub is_3d: bool,
     /// Storage units (UOR) per master unit, `f64` at `0xe0`.
     pub uor_per_master: f64,
-    /// Global origin in UOR, 3 x `f64` at `0xc8`.
+    /// Global origin in UOR, 3 x `f64` at `0x70`.
     pub global_origin: UorPoint,
     /// Model extents in UOR, 6 x `i64` at `0x90`.
     pub extents: [i64; 6],
@@ -829,7 +829,7 @@ pub(crate) fn parse_model_header(b: &[u8], enc: impl Into<TextDecoder>) -> Optio
         type_word,
         is_3d: type_word & MODEL_2D_FLAG == 0,
         uor_per_master,
-        global_origin: le::f64s::<3>(rec, 0xc8).unwrap_or([0.0; 3]),
+        global_origin: le::f64s::<3>(rec, 0x70).unwrap_or([0.0; 3]),
         extents,
         master: unit(0x48, 0x50, 0x13),
         sub: unit(0x4c, 0x60, 0x14),
@@ -983,7 +983,7 @@ pub(crate) mod tests {
         put(&mut body, 0x58, &1.0f64.to_le_bytes());
         put(&mut body, 0x60, &1000.0f64.to_le_bytes());
         put(&mut body, 0x68, &1.0f64.to_le_bytes());
-        put(&mut body, 0xc8, &5.0f64.to_le_bytes());
+        put(&mut body, 0x70, &5.0f64.to_le_bytes());
         put(&mut body, 0xe0, &uor_per_master.to_le_bytes());
         let mut link = Vec::new();
         let mut s = vec![0xff, 0xfd];

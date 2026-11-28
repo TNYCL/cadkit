@@ -75,6 +75,9 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- DGN V8: the model global origin is read from the model header at `0x70` (was `0xC8`,
+  zero in every sample); files with a non-zero global origin now map to MicroStation's
+  coordinates (for example shifted by (500000, 1000000) m).
 - DGN V8 text payloads, V8 text tag values and V8 string linkages (`fe ff`) starting with a
   UTF-16 byte-order mark decode as UTF-16 (LE / BE) when the rest is clean UTF-16 (even
   length, at most one trailing NUL, no lone surrogate, no control character but tab/CR/LF);
