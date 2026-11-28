@@ -722,7 +722,7 @@ fn inspect<'py>(
 
 /// Reads a drawing from a path or from bytes.
 #[pyfunction]
-#[pyo3(signature = (source, *, keep_raw=false, codepage=None, max_input_bytes=None, max_decompressed_bytes=None, max_objects=None, max_depth=None))]
+#[pyo3(signature = (source, *, keep_raw=false, codepage=None, max_input_bytes=None, max_decompressed_bytes=None, max_objects=None, max_depth=None, rsc_font_names=None, line_code_scale=None))]
 #[allow(clippy::too_many_arguments)]
 fn read(
     py: Python<'_>,
@@ -733,9 +733,11 @@ fn read(
     max_decompressed_bytes: Option<u64>,
     max_objects: Option<u64>,
     max_depth: Option<u32>,
+    rsc_font_names: Option<std::collections::BTreeMap<u32, String>>,
+    line_code_scale: Option<f64>,
 ) -> PyResult<Document> {
     let input = source_input(py, source)?;
-    let options = build_read_options(
+    let mut options = build_read_options(
         keep_raw,
         codepage,
         max_input_bytes,
@@ -743,6 +745,8 @@ fn read(
         max_objects,
         max_depth,
     );
+    options.rsc_font_names = rsc_font_names.unwrap_or_default();
+    options.line_code_scale = line_code_scale;
     let result = py.detach(|| match input {
         Ok(bytes) => cadkit::read_with(&bytes, &options),
         Err(path) => cadkit::open_with(path, &options),

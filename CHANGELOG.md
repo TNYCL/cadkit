@@ -78,6 +78,15 @@ All notable changes are recorded here. The format follows
 - DGN ellipses (15) with property bit `0x8000` are holes (`dgn.hole`), so a hole ellipse in
   a cell cuts its filled solids in DXF output. Fill HATCHes have a normal with `z >= 0`,
   and an arc-less filled complex shape off the XY plane gets its own plane.
+- DGN text styles: SHX fonts (512-1023) get font file `<name>.shx`; TrueType styles
+  (>= 1024) carry `dxf.xdata.ACAD` `1000 <family>`, `1071 0`, which the DXF writer now
+  writes on STYLE records (R2000+) with the APPID registered.
+- New `ReadOptions::rsc_font_names` (pycadkit `rsc_font_names=`) names MicroStation RSC
+  fonts (< 256); mapped styles take the name and font file `<name>.shx`, as MicroStation's
+  DXF export does.
+- New `ReadOptions::line_code_scale` (pycadkit `line_code_scale=`): the DGN line codes 1-7
+  take MicroStation's patterns scaled by this many master units per line-code unit
+  (MicroStation uses 0.006 x the view-1 width; about 9 m on metre cadastral sheets).
 - DGN fill (linkage `0x0041`) is resolved to `dgn.fill_rgb` and written to DXF as a HATCH
   SOLID before the outline of filled shapes, complex shapes and ellipses at any depth (true
   colour; ByLayer / ByBlock for by-level / by-cell fills); cells and shared-cell blocks with

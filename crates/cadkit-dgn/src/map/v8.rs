@@ -42,6 +42,7 @@ fn items<'a>(
 
 fn map_file(file: &V8File, options: &ReadOptions, enc: TextDecoder) -> Document {
     let mut m = Mapper::new(options.keep_raw, options.limits.max_depth);
+    m.apply_options(options);
     m.v8 = true;
     let named = items(
         file.named_pages.iter().flat_map(|p| p.elements.iter()),

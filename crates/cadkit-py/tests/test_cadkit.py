@@ -237,6 +237,16 @@ def test_v8seed_public_roundtrip(dxf_doc):
     assert cadkit.read(encoded).format == "dgn_v8"
 
 
+def test_read_dgn_font_and_line_code_kwargs():
+    path = REPO / "corpus/public/gdal/test_dgnv8.dgn"
+    if not path.exists():
+        pytest.skip("public sample missing")
+    doc = cadkit.read(path, rsc_font_names={150: "Vnarial"}, line_code_scale=9.0)
+    assert doc.format == "dgn_v8"
+    bad = cadkit.read(path, line_code_scale=-1.0)
+    assert any(w["code"] == "dgn.line_code_scale_invalid" for w in bad.warnings)
+
+
 def test_strip_dgn_seed_public_sample():
     path = REPO / "corpus/public/gdal/test_dgnv8.dgn"
     if not path.exists():

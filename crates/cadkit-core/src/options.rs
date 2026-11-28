@@ -112,6 +112,12 @@ pub struct ReadOptions {
     /// Code page (WHATWG label, e.g. `"windows-1254"`) for 8-bit text when the file does not
     /// declare one. `None` uses the reader's default (windows-1252).
     pub fallback_codepage: Option<String>,
+    /// DGN: font name for MicroStation RSC font numbers (`< 256`); the text style takes that
+    /// name and the SHX font file `<name>.shx`.
+    pub rsc_font_names: std::collections::BTreeMap<u32, String>,
+    /// DGN: length in master units of the line-code unit that scales the built-in line
+    /// styles 1..=7 (MicroStation patterns). `None` keeps cadkit's paper-millimetre lengths.
+    pub line_code_scale: Option<f64>,
 }
 
 impl ReadOptions {
@@ -135,6 +141,18 @@ impl ReadOptions {
     /// Sets the fallback 8-bit code page label (for example `"windows-1254"` or `"cp857"`).
     pub fn with_fallback_codepage(mut self, codepage: impl Into<String>) -> Self {
         self.fallback_codepage = Some(codepage.into());
+        self
+    }
+
+    /// Sets [`ReadOptions::rsc_font_names`].
+    pub fn with_rsc_font_names(mut self, names: std::collections::BTreeMap<u32, String>) -> Self {
+        self.rsc_font_names = names;
+        self
+    }
+
+    /// Sets [`ReadOptions::line_code_scale`].
+    pub fn with_line_code_scale(mut self, scale: f64) -> Self {
+        self.line_code_scale = Some(scale);
         self
     }
 }

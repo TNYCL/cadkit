@@ -444,6 +444,13 @@ impl Writer<'_> {
         for lt in &doc.linetypes {
             self.linetype_name(&lt.name);
         }
+        for s in &doc.text_styles {
+            for k in s.props.keys() {
+                if let Some(app) = k.strip_prefix("dxf.xdata.") {
+                    self.appids.insert(clean_name(app));
+                }
+            }
+        }
         self.styles.add("Standard");
         for s in &doc.text_styles {
             self.styles.add(&s.name);
@@ -1159,7 +1166,15 @@ impl Writer<'_> {
 
         // STYLE
         {
-            let mut list: Vec<(String, f64, f64, f64, String)> = Vec::new();
+            type Row<'a> = (
+                String,
+                f64,
+                f64,
+                f64,
+                String,
+                Option<&'a cadkit_core::Props>,
+            );
+            let mut list: Vec<Row<'_>> = Vec::new();
             let mut seen: BTreeSet<String> = BTreeSet::new();
             for s in &doc.text_styles {
                 let n = self.styles.add(&s.name);
@@ -1170,7 +1185,14 @@ impl Writer<'_> {
                     } else {
                         1.0
                     };
-                    list.push((n, s.height.max(0.0), wf, s.oblique.to_degrees(), font));
+                    list.push((
+                        n,
+                        s.height.max(0.0),
+                        wf,
+                        s.oblique.to_degrees(),
+                        font,
+                        Some(&s.props),
+                    ));
                 }
             }
             let mut referenced: Vec<String> = vec!["Standard".to_owned()];
@@ -1196,13 +1218,13 @@ impl Writer<'_> {
                 }
                 let n = self.styles.add(&r);
                 if seen.insert(n.to_lowercase()) {
-                    list.push((n, 0.0, 1.0, 0.0, "txt".to_owned()));
+                    list.push((n, 0.0, 1.0, 0.0, "txt".to_owned(), None));
                 }
             }
             // Standard first.
             list.sort_by_key(|(n, ..)| !n.eq_ignore_ascii_case("Standard"));
             let t = self.table_head(&mut out, "STYLE", list.len());
-            for (name, h, wf, obl, font) in list {
+            for (name, h, wf, obl, font, props) in list {
                 self.record_head(&mut out, "STYLE", t, "AcDbTextStyleTableRecord", &name);
                 out.int(70, 0);
                 out.real(40, h);
@@ -1212,6 +1234,9 @@ impl Writer<'_> {
                 out.real(42, if h > 0.0 { h } else { 2.5 });
                 out.text(3, &font);
                 out.text(4, "");
+                if let (Some(props), false) = (props, r12) {
+                    self.xdata(&mut out, props, None);
+                }
             }
             out.word(0, "ENDTAB");
         }

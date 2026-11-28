@@ -237,6 +237,10 @@ pub(crate) struct Mapper {
     /// Font number -> name.
     pub(crate) fonts: HashMap<u32, String>,
     pub(crate) used_fonts: BTreeSet<u32>,
+    /// [`cadkit_core::ReadOptions::rsc_font_names`].
+    pub(crate) rsc_font_names: BTreeMap<u32, String>,
+    /// Validated [`cadkit_core::ReadOptions::line_code_scale`].
+    pub(crate) line_code_scale: Option<f64>,
     /// V8: tag set definition element id -> set; V7: set number -> set.
     pub(crate) tag_sets: HashMap<u64, TagSetData>,
     /// Target element id -> (tag item index, attribute) waiting to be attached.
@@ -268,6 +272,8 @@ impl Mapper {
             used_styles: BTreeSet::new(),
             fonts: HashMap::new(),
             used_fonts: BTreeSet::new(),
+            rsc_font_names: BTreeMap::new(),
+            line_code_scale: None,
             tag_sets: HashMap::new(),
             pending_tags: HashMap::new(),
             attached: HashSet::new(),
@@ -278,6 +284,23 @@ impl Mapper {
             counts: BTreeMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    /// Takes the DGN-specific reader options.
+    pub(crate) fn apply_options(&mut self, options: &cadkit_core::ReadOptions) {
+        self.rsc_font_names = options.rsc_font_names.clone();
+        self.line_code_scale = match options.line_code_scale {
+            Some(u) if !(u.is_finite() && u > 0.0) => {
+                self.warn(
+                    "dgn.line_code_scale_invalid",
+                    format!("line_code_scale {u} is not a finite positive length; ignored"),
+                    None,
+                    None,
+                );
+                None
+            }
+            u => u,
+        };
     }
 
     /// Records a warning that may repeat many times; reported once with a count.
@@ -353,7 +376,8 @@ impl Mapper {
         }
     }
 
-    /// Text styles for every font referenced by text.
+    /// Text styles for every font referenced by text. MicroStation font numbers: RSC
+    /// `< 256`, SHX `512..1024`, TrueType `>= 1024`.
     pub(crate) fn text_styles(&self) -> Vec<TextStyle> {
         self.used_fonts
             .iter()
@@ -361,20 +385,38 @@ impl Mapper {
                 let name = self.font_style_name(*f);
                 let mut props = Props::new();
                 props.insert("dgn.font_number".into(), Value::Int(i64::from(*f)));
+                let font = match (*f, self.rsc_font_names.get(f)) {
+                    (0..256, Some(rsc)) => Some(shx_file(rsc)),
+                    (512..1024, _) => self.fonts.get(f).map(|n| shx_file(n)),
+                    _ => self.fonts.get(f).cloned(),
+                };
+                if *f >= 1024
+                    && let Some(family) = &font
                 {
-                    let mut style = TextStyle::new(name)
-                        .with_width_factor(1.0)
-                        .with_props(props);
-                    style.font = self.fonts.get(f).cloned();
-                    style
+                    // ACAD 1000 = TrueType family, 1071 = style flags: regular, since DGN
+                    // bold/italic belong to the text, not the font (MicroStation writes 0 too).
+                    props.insert(
+                        "dxf.xdata.ACAD".into(),
+                        Value::List(vec![
+                            Value::List(vec![Value::Int(1000), Value::Text(family.clone())]),
+                            Value::List(vec![Value::Int(1071), Value::Int(0)]),
+                        ]),
+                    );
                 }
+                let mut style = TextStyle::new(name)
+                    .with_width_factor(1.0)
+                    .with_props(props);
+                style.font = font;
+                style
             })
             .collect()
     }
 
     fn font_style_name(&self, f: u32) -> String {
-        self.fonts
-            .get(&f)
+        (f < 256)
+            .then(|| self.rsc_font_names.get(&f))
+            .flatten()
+            .or_else(|| self.fonts.get(&f))
             .cloned()
             .unwrap_or_else(|| format!("DGN_FONT_{f}"))
     }
@@ -426,6 +468,8 @@ impl Mapper {
     /// the drawing units are), so their nominal paper pattern is converted into drawing
     /// units here; without a known unit the pattern stays empty and the name and
     /// `dgn.style` alone identify the style.
+    /// With a line-code scale the built-in styles take MicroStation's patterns in line-code
+    /// units instead of cadkit's paper millimeters.
     pub(crate) fn linetypes(&self, meters_per_unit: Option<f64>) -> Vec<Linetype> {
         let units_per_mm = meters_per_unit
             .map(|m| 0.001 / m)
@@ -435,7 +479,11 @@ impl Mapper {
             .map(|s| {
                 let mut props = Props::new();
                 props.insert("dgn.style".into(), Value::Int(i64::from(*s)));
-                Linetype::new(style_name(*s), style_pattern(*s, units_per_mm)).with_props(props)
+                let pattern = match self.line_code_scale {
+                    Some(u) => scaled(style_pattern_code(*s), Some(u)),
+                    None => scaled(style_pattern_mm(*s), units_per_mm),
+                };
+                Linetype::new(style_name(*s), pattern).with_props(props)
             })
             .collect()
     }
@@ -1164,17 +1212,43 @@ fn style_pattern_mm(s: u32) -> &'static [f64] {
     }
 }
 
-/// [`style_pattern_mm`] in drawing units, `units_per_mm` being the number of drawing units
-/// in one paper millimeter; empty when that is unknown or a length would not be finite.
-fn style_pattern(s: u32, units_per_mm: Option<f64>) -> Vec<f64> {
-    let Some(k) = units_per_mm else {
+/// Dash-gap pattern of the built-in styles in MicroStation line-code units, as MicroStation
+/// draws codes 1, 2, 3 and 5; 4, 6 and 7 keep [`style_pattern_mm`]'s proportions with its
+/// 1.5 mm gap mapped to the 2/3-unit gap.
+fn style_pattern_code(s: u32) -> &'static [f64] {
+    const G: f64 = -2.0 / 3.0;
+    match s {
+        1 => &[1.0 / 600.0, -1.0],
+        2 => &[1.0, G],
+        3 => &[5.0 / 3.0, G],
+        4 => &[2.0, G, 0.0, G],
+        5 => &[0.5, G],
+        6 => &[2.0, G, 0.0, G, 0.0, G],
+        7 => &[8.0 / 3.0, G, 2.0 / 3.0, G],
+        _ => &[],
+    }
+}
+
+/// `pattern` times `k` (drawing units per pattern unit); empty when `k` is unknown or a
+/// length would not be finite.
+fn scaled(pattern: &[f64], k: Option<f64>) -> Vec<f64> {
+    let Some(k) = k else {
         return Vec::new();
     };
-    let pattern: Vec<f64> = style_pattern_mm(s).iter().map(|v| v * k).collect();
+    let pattern: Vec<f64> = pattern.iter().map(|v| v * k).collect();
     if pattern.iter().all(|v| v.is_finite()) {
         pattern
     } else {
         Vec::new()
+    }
+}
+
+/// SHX font file name of a MicroStation font name.
+fn shx_file(name: &str) -> String {
+    if name.to_ascii_lowercase().ends_with(".shx") {
+        name.to_owned()
+    } else {
+        format!("{name}.shx")
     }
 }
 
@@ -2626,5 +2700,83 @@ mod tests {
                 .iter()
                 .all(|l| l.pattern.is_empty())
         );
+    }
+
+    #[test]
+    fn font_kinds_and_rsc_names_shape_text_styles() {
+        let mut m = Mapper::new(false, 64);
+        m.fonts.insert(600, "romans".into());
+        m.fonts.insert(1030, "Arial".into());
+        m.used_fonts.extend([3, 150, 600, 1030]);
+        let style = |m: &Mapper, n: u32| {
+            m.text_styles()
+                .into_iter()
+                .find(|s| s.props.get("dgn.font_number") == Some(&Value::Int(i64::from(n))))
+                .unwrap()
+        };
+        // Without a map RSC fonts stay as before.
+        assert_eq!(style(&m, 150).name, "DGN_FONT_150");
+        assert_eq!(style(&m, 150).font, None);
+        let shx = style(&m, 600);
+        assert_eq!(
+            (shx.name.as_str(), shx.font.as_deref()),
+            ("romans", Some("romans.shx"))
+        );
+        assert!(!shx.props.contains_key("dxf.xdata.ACAD"));
+        let tt = style(&m, 1030);
+        assert_eq!(
+            (tt.name.as_str(), tt.font.as_deref()),
+            ("Arial", Some("Arial"))
+        );
+        assert_eq!(
+            tt.props.get("dxf.xdata.ACAD"),
+            Some(&Value::List(vec![
+                Value::List(vec![Value::Int(1000), Value::Text("Arial".into())]),
+                Value::List(vec![Value::Int(1071), Value::Int(0)]),
+            ]))
+        );
+
+        let options = cadkit_core::ReadOptions::default()
+            .with_rsc_font_names([(150, "Vnarial".to_owned())].into());
+        m.apply_options(&options);
+        let rsc = style(&m, 150);
+        assert_eq!(
+            (rsc.name.as_str(), rsc.font.as_deref()),
+            ("Vnarial", Some("Vnarial.shx"))
+        );
+        assert_eq!(m.font_style_name(150), "Vnarial");
+        assert_eq!(style(&m, 3).name, "DGN_FONT_3");
+    }
+
+    #[test]
+    fn line_code_scale_gives_microstation_patterns() {
+        let mut m = Mapper::new(false, 64);
+        m.used_styles.extend([0, 1, 2, 3, 5, 7]);
+        let before = m.linetypes(Some(1.0));
+        m.apply_options(&cadkit_core::ReadOptions::default());
+        assert_eq!(m.linetypes(Some(1.0)), before);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut b = Mapper::new(false, 64);
+            b.apply_options(&cadkit_core::ReadOptions::default().with_line_code_scale(bad));
+            assert_eq!(b.line_code_scale, None);
+            assert_eq!(b.warnings[0].code, "dgn.line_code_scale_invalid");
+        }
+        m.apply_options(&cadkit_core::ReadOptions::default().with_line_code_scale(9.0));
+        let lts = m.linetypes(Some(1.0));
+        let pattern = |name: &str| lts.iter().find(|l| l.name == name).unwrap().pattern.clone();
+        let same = |a: Vec<f64>, b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
+        };
+        assert!(pattern("DGN_SOLID").is_empty());
+        assert!(same(pattern("DGN_DOTTED"), &[0.015, -9.0]));
+        assert!(same(pattern("DGN_MEDIUM_DASH"), &[9.0, -6.0]));
+        assert!(same(pattern("DGN_LONG_DASH"), &[15.0, -6.0]));
+        assert!(same(pattern("DGN_SHORT_DASH"), &[4.5, -6.0]));
+        assert!(same(
+            pattern("DGN_LONG_DASH_SHORT_DASH"),
+            &[24.0, -6.0, 6.0, -6.0]
+        ));
+        // The scale is in master units: independent of the drawing unit.
+        assert_eq!(m.linetypes(None), lts);
     }
 }

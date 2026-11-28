@@ -453,7 +453,7 @@ impl Writer<'_> {
         }
     }
 
-    fn xdata(&mut self, out: &mut Out, props: &Props, group: Option<&str>) {
+    pub(super) fn xdata(&mut self, out: &mut Out, props: &Props, group: Option<&str>) {
         let mut wrote_group = false;
         for (key, value) in props {
             let Some(app) = key.strip_prefix("dxf.xdata.") else {

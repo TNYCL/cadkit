@@ -601,15 +601,22 @@ components), which the DXF writer uses for the fill boundary only.
   definition) the pattern is empty and the name and `dgn.style` identify the style. The
   millimetre lengths are cadkit's own choice, not file data (dash, gap, …; 0 = dot):
 
-  | Style | Name | Paper pattern (mm) |
-  |---|---|---|
-  | 1 | `DGN_DOTTED` | 0, −1.5 |
-  | 2 | `DGN_MEDIUM_DASH` | 3, −1.5 |
-  | 3 | `DGN_LONG_DASH` | 6, −1.5 |
-  | 4 | `DGN_DOT_DASH` | 4.5, −1.5, 0, −1.5 |
-  | 5 | `DGN_SHORT_DASH` | 1.5, −1.5 |
-  | 6 | `DGN_DASH_DOUBLE_DOT` | 4.5, −1.5, 0, −1.5, 0, −1.5 |
-  | 7 | `DGN_LONG_DASH_SHORT_DASH` | 6, −1.5, 1.5, −1.5 |
+  | Style | Name | Paper pattern (mm) | `line_code_scale` pattern (units u) |
+  |---|---|---|---|
+  | 1 | `DGN_DOTTED` | 0, −1.5 | 1/600, −1 |
+  | 2 | `DGN_MEDIUM_DASH` | 3, −1.5 | 1, −2/3 |
+  | 3 | `DGN_LONG_DASH` | 6, −1.5 | 5/3, −2/3 |
+  | 4 | `DGN_DOT_DASH` | 4.5, −1.5, 0, −1.5 | 2, −2/3, 0, −2/3 |
+  | 5 | `DGN_SHORT_DASH` | 1.5, −1.5 | 1/2, −2/3 |
+  | 6 | `DGN_DASH_DOUBLE_DOT` | 4.5, −1.5, 0, −1.5, 0, −1.5 | 2, −2/3, 0, −2/3, 0, −2/3 |
+  | 7 | `DGN_LONG_DASH_SHORT_DASH` | 6, −1.5, 1.5, −1.5 | 8/3, −2/3, 2/3, −2/3 |
+
+  `ReadOptions::line_code_scale` (length u of the line-code unit in master units) replaces
+  the paper pattern with MicroStation's line-code pattern times u (independent of
+  `meters_per_unit`). Codes 1, 2, 3 and 5 are measured from MicroStation (oracle B4); 4, 6
+  and 7 were not observed and keep the paper proportions with the 1.5 mm gap set to 2/3 u.
+  MicroStation's u is 0.006 × the view-1 width; u = 9 suits metre-unit cadastral sheets.
+  A non-finite or non-positive value is ignored with warning `dgn.line_code_scale_invalid`.
 - **Text**: the stored origin is the **lower-left corner** of the text box for every
   justification. Evidence: GDAL dgnlib documents it ("Bottom left corner of text") and its
   writer computes text bounds from it; smalltest's center-center text has origin x = range
@@ -625,7 +632,15 @@ components), which the DXF writer uses for the fill boundary only.
   estimate; `dgn.text_length_estimated = true`).
   `end_point = None`. The stored origin is kept in `dgn.origin`, the length in
   `dgn.text_length`, the code in `dgn.justification`. Width factor = width / height.
-  Style = font name (font table) or `DGN_FONT_n`; one `TextStyle` per font. Checks:
+  Style = font name (font table) or `DGN_FONT_n`; one `TextStyle` per font. Font numbers
+  (oracle B7): RSC `< 256`, SHX `512..1024` (font file `<name>.shx`), TrueType `>= 1024`
+  (font = family name, plus `dxf.xdata.ACAD = [[1000, family], [1071, 0]]` as AutoCAD
+  styles carry; 1071 = regular since DGN bold/italic belong to the text, not the font, and
+  MicroStation's export also writes it). RSC fonts have no file
+  name in the DGN: `ReadOptions::rsc_font_names` maps a number to a name, the style then
+  takes that name and font `<name>.shx` (MicroStation's DXF export, oracle B6/B7), for V7
+  and V8; unmapped numbers keep the font table name or `DGN_FONT_n` without a font file.
+  Text node fonts need no style: the node's child texts carry the same font. Checks:
   smalltest's center-center anchor equals the range center within 1e-6; the oracle texts
   (all left-top) keep their CSV point in `dgn.origin` with the anchor one height above it
   along the rotated Y axis; all 12,623 TreeText texts are left-bottom (anchor = origin,
@@ -780,7 +795,8 @@ components), which the DXF writer uses for the fill boundary only.
   `dgn.stream_unreadable`, `dgn.model_header`, `dgn.model_index`, `dgn.v7_truncated`,
   `dgn.v7_units`, `dgn.unknown_element.type_N`, `dgn.decode_failed.type_N`,
   `dgn.tag_target_missing`, `dgn.raster_unlinked`, `dgn.bspline_knots`, `dgn.depth_limit`,
-  `dgn.complex_count`, `dgn.color_extended_unresolved`
+  `dgn.complex_count`, `dgn.color_extended_unresolved`, `dgn.v7_complex_length_wrapped`,
+  `dgn.line_code_scale_invalid`
   (repeated issues are aggregated with a count).
 
 ## Tag sets in props

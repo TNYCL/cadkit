@@ -536,3 +536,25 @@ fn oem_codepage_dos857_and_mtext_percent_codes_decode() {
     };
     assert_eq!(plain, "Kat \u{131} \u{15e}");
 }
+
+#[test]
+fn text_style_xdata_is_written_after_code_4() {
+    let mut props = Props::new();
+    props.insert(
+        "dxf.xdata.ACAD".into(),
+        Value::List(vec![
+            Value::List(vec![Value::Int(1000), Value::Text("Arial".into())]),
+            Value::List(vec![Value::Int(1071), Value::Int(0)]),
+        ]),
+    );
+    let mut doc = Document::default();
+    doc.text_styles
+        .push(TextStyle::new("Arial").with_font("Arial").with_props(props));
+    let dxf = cadkit_dxf::write(&doc, DxfVersion::R2018).unwrap();
+    assert!(
+        dxf.contains("  3\r\nArial\r\n  4\r\n\r\n1001\r\nACAD\r\n1000\r\nArial\r\n1071\r\n0\r\n"),
+        "{dxf}"
+    );
+    let r12 = cadkit_dxf::write(&doc, DxfVersion::R12).unwrap();
+    assert!(!r12.contains("  4\r\n\r\n1001"));
+}

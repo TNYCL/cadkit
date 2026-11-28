@@ -154,6 +154,9 @@ linetypes, text styles and dimension styles that are referenced but undefined ar
   R2004+; R2000 uses the nearest ACI. The dimension measurement (42) is written for R2007+.
 * **Spaces** — `Model`s of kind `Model` after the first, and every `Layout`/`Sheet`, become layouts. A document
   without layouts gets an empty `Layout1`.
+* **STYLE xdata** - `TextStyle.props` `dxf.xdata.<APPID>` are written after group 4 (R2000+, not R12) with
+  their APPID registered, as for entities (DGN TrueType fonts carry `ACAD` `1000 family`). Styles created only
+  from Text/MText references carry none.
 * **Groups** are flattened (children are written in place); the group name goes to XDATA
   `CADKIT_GROUP` (`1000 name`) on each child. `Group.origin` is dropped. A `ComplexChain` / `ComplexShape`
   group whose children (lines, polylines, circular arcs and ellipses, nested complex groups) meet end to end

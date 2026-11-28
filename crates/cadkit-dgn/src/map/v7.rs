@@ -244,6 +244,7 @@ fn stored_components(
 
 fn map_file(file: &V7View<'_>, options: &ReadOptions, enc: TextDecoder) -> Document {
     let mut m = Mapper::new(options.keep_raw, options.limits.max_depth);
+    m.apply_options(options);
     let mut warnings = file.warnings.clone();
 
     let mut ends: Vec<Option<usize>> = file
