@@ -530,6 +530,34 @@ inside `offset + 38 + 2·total_words` (B-spline headers: `offset + 40 + 2·desc_
 skipped (counted in `dgn.deleted_count`). Records without a display header and types 5,
 8, 66 are design data, not entities.
 
+Wrapped lengths: `total_words` (u16 at 36) and the count (u16 at 38 of 7, 12, 14, 18, 19)
+wrap past 128 KiB / 65,536 records (one private V7 file: 8 complex shapes and the 8 shared
+cell definitions (34) holding them, the largest count 123,554 stored as 58,018). The count
+is the number of records inside the description, nested headers and their components
+included (all 3,205 unwrapped counted headers of that file match it). Repair, in order, for
+each header that is not deleted (record boundaries: every record, deleted or control
+included, and the end of the stream):
+
+1. A header that is not itself a component takes the end of the following run of component
+   records when that end lies `k · 131,072` bytes past the stored end and passes the count.
+   Cells (2, 34) have no count, so their wrapped end can land on a component boundary; this
+   rule catches it (all 8 shared cell definitions of that file).
+2. The stored end is kept when it is on a boundary and the count matches mod 65,536.
+3. Otherwise the largest `end + k · 131,072` inside the enclosing header that passes (a
+   count repeats every 65,536 records: in that file the shape storing 58,018 matches at
+   k = 30 and at k = 64, its true end).
+4. Else one inside the component run but past the enclosing header, when every enclosing
+   header ending before it can itself move by multiples of 131,072 to a boundary (and
+   count) holding it: a nested cell whose wrapped end hit a boundary grows to hold the shape
+   its count repaired.
+5. Else a stored end on a boundary is kept as stored (a wrong count alone moves nothing),
+   and one off the grid becomes the end of the component run (bounded by the enclosing
+   header).
+
+Headers whose end changed get one aggregated `dgn.v7_complex_length_wrapped` warning per
+file (any rule above, wrapped or not), stating the first one's offset, stored words and
+count, with the number of repaired headers.
+
 ## Mapping decisions
 
 - **Coordinates**: UOR → master units of the first model (`Document::units`); other models

@@ -106,6 +106,11 @@ All notable changes are recorded here. The format follows
   the entity that was hit; drawings in map coordinates display correctly; 3D building
   models made of DGN shapes are offered in 3D; raster references no longer clutter the
   sheet.
+- DGN V7: complex headers and shared cell definitions whose description exceeds 128 KiB
+  store a wrapped (mod 65,536) word count and element count; the group used to close early
+  and leave its remaining components loose in model space. The end is now moved by
+  multiples of 128 KiB to the record boundary whose element count matches, with a
+  `dgn.v7_complex_length_wrapped` warning per repaired header.
 
 ## [0.5.4] - 2026-11-16
 
