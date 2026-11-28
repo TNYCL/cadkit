@@ -9,9 +9,10 @@
 mod complex;
 mod curves;
 mod entities;
+mod fill;
 mod out;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cadkit_core::text::OemCodepage;
 use cadkit_core::{
@@ -139,6 +140,12 @@ pub(crate) struct Writer<'a> {
     pub plotstyle: u64,
     /// Explicit `$DWGCODEPAGE` override for legacy 8-bit DXF output.
     pub dwg_codepage: Option<&'static str>,
+    pub no_fill: bool,
+    pub block_index: HashMap<&'a str, &'a cadkit_core::Block>,
+    pub absorbed_fills: HashSet<String>,
+    pub late_fills: String,
+    pub merging_blocks: HashSet<String>,
+    pub byblock_fill: Option<fill::CellSymbology>,
 }
 
 #[derive(Clone, Copy)]
@@ -323,6 +330,12 @@ fn write_with_codepage(
         viewport_id: 1,
         plotstyle: 0,
         dwg_codepage,
+        no_fill: false,
+        block_index: HashMap::new(),
+        absorbed_fills: HashSet::new(),
+        late_fills: String::new(),
+        merging_blocks: HashSet::new(),
+        byblock_fill: None,
         continuous: if ver == DxfVersion::R12 {
             "CONTINUOUS"
         } else {
@@ -566,6 +579,7 @@ impl Writer<'_> {
     fn run(&mut self) -> String {
         let doc = self.doc;
         self.collect_references();
+        self.plan_cell_fills();
         let (mut model, mut layouts) = self.plan_spaces(doc);
 
         // Handles that are referenced before they are written.
@@ -677,7 +691,7 @@ impl Writer<'_> {
             }
             self.write_block_shell(&mut blocks_out, name, *h, b.base_point, flags, xref);
             if !b.is_xref {
-                self.write_entity_list(&mut blocks_out, &b.entities, *h, false);
+                self.write_block_entities(&mut blocks_out, b, *h);
             }
             self.end_block(&mut blocks_out, *h);
         }

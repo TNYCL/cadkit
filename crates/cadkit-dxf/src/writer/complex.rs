@@ -27,6 +27,16 @@ struct Piece {
 }
 
 pub(crate) fn chain_complex(e: &Entity) -> Option<ChainedLoop> {
+    chain(e, false)
+}
+
+/// MicroStation fills a complex shape whose parts do not meet with straight segments
+/// across the gaps, so its fill boundary joins parts at any distance.
+pub(crate) fn fill_loop(e: &Entity) -> Option<ChainedLoop> {
+    chain(e, true)
+}
+
+fn chain(e: &Entity, join_gaps: bool) -> Option<ChainedLoop> {
     let EntityKind::Group {
         group_kind,
         children,
@@ -79,7 +89,8 @@ pub(crate) fn chain_complex(e: &Entity) -> Option<ChainedLoop> {
             end.distance_to(first.position),
             end.distance_to(last.position),
         );
-        if to_first.min(to_last) > tol {
+        let gap = to_first.min(to_last);
+        if gap > tol && !join_gaps {
             return None;
         }
         let verts = if to_first <= to_last {
@@ -87,11 +98,15 @@ pub(crate) fn chain_complex(e: &Entity) -> Option<ChainedLoop> {
         } else {
             reversed(&piece.verts)
         };
-        append(&mut path, verts);
+        if gap > tol {
+            path.extend(verts);
+        } else {
+            append(&mut path, verts);
+        }
     }
     if closed {
         let gap = path.first()?.position.distance_to(path.last()?.position);
-        if gap > tol {
+        if gap > tol && !join_gaps {
             return None;
         }
         if gap <= zero {

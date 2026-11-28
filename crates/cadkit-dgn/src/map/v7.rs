@@ -1,6 +1,6 @@
 //! V7 file -> `Document`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use cadkit_core::{
     Block, Document, Format, Layer, LengthUnit, Model, ModelKind, Props, ReadOptions, Result,
@@ -9,7 +9,7 @@ use cadkit_core::{
 
 use crate::budget::Budget;
 use crate::le;
-use crate::map::{Item, Mapper, Xf, tree_v7, unit_from_label};
+use crate::map::{Item, Mapper, Node, Xf, tree_v7, unit_from_label};
 use crate::native::element::ElementData;
 use crate::native::v7::{self, V7Slice, V7View, description_end_bytes};
 use crate::text::{self, TextDecoder};
@@ -215,6 +215,33 @@ fn repair_wrapped_ends(
     Some(Warning::new("dgn.v7_complex_length_wrapped", message).with_offset(r.offset as u64))
 }
 
+/// MicroStation reads a complex shape whose description length wrapped only up to the
+/// stored length and fills the components that start within it; records those counts for
+/// the DXF fill.
+fn stored_components(
+    nodes: &[Node],
+    items: &[Item<'_>],
+    wrapped: &HashMap<u64, u64>,
+    out: &mut HashMap<u64, usize>,
+) {
+    for node in nodes {
+        if let Some(it) = items.get(node.idx)
+            && it.el.header.type_code == 14
+            && let Some(&end) = wrapped.get(&it.offset)
+        {
+            let n = node
+                .children
+                .iter()
+                .filter(|c| items.get(c.idx).is_some_and(|c| c.offset < end))
+                .count();
+            if n < node.children.len() {
+                out.insert(it.offset, n);
+            }
+        }
+        stored_components(&node.children, items, wrapped, out);
+    }
+}
+
 fn map_file(file: &V7View<'_>, options: &ReadOptions, enc: TextDecoder) -> Document {
     let mut m = Mapper::new(options.keep_raw, options.limits.max_depth);
     let mut warnings = file.warnings.clone();
@@ -224,11 +251,19 @@ fn map_file(file: &V7View<'_>, options: &ReadOptions, enc: TextDecoder) -> Docum
         .iter()
         .map(|r| description_end_bytes(r.offset, r.bytes))
         .collect();
+    let stored = ends.clone();
     warnings.extend(repair_wrapped_ends(
         &file.records,
         file.end_offset,
         &mut ends,
     ));
+    let wrapped: HashMap<u64, u64> = file
+        .records
+        .iter()
+        .zip(ends.iter().zip(stored))
+        .filter(|(_, (now, before))| **now != *before)
+        .filter_map(|(r, (_, before))| Some((r.offset as u64, before? as u64)))
+        .collect();
     let all: Vec<(Item<'_>, Option<u64>)> = file
         .records
         .iter()
@@ -287,6 +322,9 @@ fn map_file(file: &V7View<'_>, options: &ReadOptions, enc: TextDecoder) -> Docum
         .filter(|(i, _)| !i.el.header.deleted && !is_control(i))
         .unzip();
     let tree = tree_v7(&items, &ends, options.limits.max_depth);
+    if !wrapped.is_empty() {
+        stored_components(&tree, &items, &wrapped, &mut m.stored_components);
+    }
 
     let mut blocks = Vec::new();
     let mut entities = Vec::new();
@@ -383,7 +421,7 @@ fn map_file(file: &V7View<'_>, options: &ReadOptions, enc: TextDecoder) -> Docum
 
 #[cfg(test)]
 mod tests {
-    use cadkit_core::{Document, Entity, EntityKind, GroupKind, ReadOptions};
+    use cadkit_core::{Document, Entity, EntityKind, GroupKind, ReadOptions, Value};
 
     use crate::native::v7::tests::{disp, mid, record};
 
@@ -579,6 +617,11 @@ mod tests {
         let m = &doc.models[0];
         assert_eq!(m.entities.len(), 2, "loose components");
         assert_eq!(group_children(&m.entities[0]), 2100);
+        // The stored end lies 128 KiB (2048 lines of 64 bytes) before the true one.
+        assert_eq!(
+            m.entities[0].props.get("dgn.stored_components"),
+            Some(&Value::Int(52))
+        );
         assert_eq!(wrapped(&doc), 1, "{:?}", doc.warnings);
     }
 

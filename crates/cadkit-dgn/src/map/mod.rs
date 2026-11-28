@@ -247,6 +247,9 @@ pub(crate) struct Mapper {
     pub(crate) xattributes: HashMap<u64, Vec<u32>>,
     /// Raster frame id -> image path.
     pub(crate) raster_paths: HashMap<u64, (Option<String>, Option<String>)>,
+    /// V7 complex shape offset -> its components that start within its wrapped (stored)
+    /// description length, when fewer than all.
+    pub(crate) stored_components: HashMap<u64, usize>,
     /// V8 file: property bit `0x0080` hides a graphic element (see [`Mapper::base`]).
     pub(crate) v8: bool,
     /// Aggregated warnings: code -> (count, first message).
@@ -270,6 +273,7 @@ impl Mapper {
             attached: HashSet::new(),
             xattributes: HashMap::new(),
             raster_paths: HashMap::new(),
+            stored_components: HashMap::new(),
             v8: false,
             counts: BTreeMap::new(),
             warnings: Vec::new(),
@@ -472,7 +476,7 @@ impl Mapper {
                     Value::Int(i64::from(h.type_flags & 0x00c0)),
                 );
             }
-            if h.properties & 0x8000 != 0 && matches!(h.type_code, 6 | 14) {
+            if h.properties & 0x8000 != 0 && matches!(h.type_code, 6 | 14 | 15) {
                 p.insert("dgn.hole".into(), Value::Bool(true));
             }
             // V8 property bit 0x0080 marks an element that is not drawn: hidden tags carry
@@ -500,7 +504,7 @@ impl Mapper {
                 ),
             );
         }
-        linkage_props(&item.el, &mut p);
+        linkage_props(&item.el, &self.palette, &mut p);
         if let Some(problem) = &item.el.problem {
             p.insert("dgn.decode_problem".into(), Value::Text(problem.clone()));
             let t = h.type_code;
@@ -665,6 +669,10 @@ impl Mapper {
         };
         let mut e = self.base(item, kind);
         self.extra_props(item, &mut e, xf);
+        if let Some(&n) = self.stored_components.get(&item.offset) {
+            e.props
+                .insert("dgn.stored_components".into(), Value::Int(n as i64));
+        }
         Some(e)
     }
 
@@ -1195,7 +1203,7 @@ fn points_value(points: &[UorPoint], xf: &Xf) -> Value {
     )
 }
 
-fn linkage_props(el: &Element, p: &mut Props) {
+fn linkage_props(el: &Element, pal: &[[u8; 3]; 256], p: &mut Props) {
     if el.linkages.is_empty() {
         return;
     }
@@ -1216,6 +1224,11 @@ fn linkage_props(el: &Element, p: &mut Props) {
             }
             LinkageData::Fill { color } => {
                 p.insert("dgn.fill_color".into(), Value::Int(i64::from(*color)));
+                // Extended (V8 > 255) fill indexes have no known RGB: the prop is left out.
+                if let Some([r, g, b]) = palette::lookup(pal, *color) {
+                    let rgb = (i64::from(r) << 16) | (i64::from(g) << 8) | i64::from(b);
+                    p.insert("dgn.fill_rgb".into(), Value::Int(rgb));
+                }
             }
             LinkageData::AssocId(id) => {
                 p.insert("dgn.assoc_id".into(), Value::Int(i64::from(*id)));
@@ -2247,6 +2260,30 @@ mod tests {
             FRAC_PI_2
         ));
         assert_eq!(rotation(&mut m, [pi, 0.0, 0.0, 0.0], true), 0.0);
+    }
+
+    #[test]
+    fn fill_rgb_resolves_palette_indexes_and_omits_extended_ones() {
+        let mut pal = palette::DEFAULT_PALETTE;
+        pal[5] = [200, 10, 20];
+        let fill = |color| linkage::Linkage {
+            offset: 0,
+            id: 0x0041,
+            flags: 0,
+            data: LinkageData::Fill { color },
+            bytes: Vec::new(),
+        };
+        let mut el = item(ElementHeader::default(), ElementData::Unknown).el;
+        el.linkages.push(fill(5));
+        let mut p = Props::new();
+        linkage_props(&el, &pal, &mut p);
+        assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(5)));
+        assert_eq!(p.get("dgn.fill_rgb"), Some(&Value::Int(0xc8_0a14)));
+        el.linkages = vec![fill(300)];
+        let mut p = Props::new();
+        linkage_props(&el, &pal, &mut p);
+        assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(300)));
+        assert!(!p.contains_key("dgn.fill_rgb"));
     }
 
     #[test]

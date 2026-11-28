@@ -1320,3 +1320,682 @@ fn polygon_interiors_are_hatch_boundaries_or_r12_outlines() {
         }
     }
 }
+
+fn dgn(mut e: Entity, dgn_type: i64, fill: Option<i64>) -> Entity {
+    e.props.insert("dgn.type".into(), Value::Int(dgn_type));
+    if let Some(rgb) = fill {
+        e.props.insert("dgn.fill_rgb".into(), Value::Int(rgb));
+    }
+    e.color = Color::aci(3);
+    e
+}
+
+fn square(a: f64, b: f64) -> Entity {
+    Entity::new(EntityKind::Polyline {
+        vertices: [(a, a), (b, a), (b, b), (a, b)]
+            .into_iter()
+            .map(|(x, y)| Vertex::at(p(x, y, 0.0)))
+            .collect(),
+        closed: true,
+        normal: Vec3::Z,
+    })
+}
+
+fn hatch_loops(e: &Entity) -> &[HatchLoop] {
+    match &e.kind {
+        EntityKind::Hatch { loops, solid, .. } => {
+            assert!(*solid);
+            loops
+        }
+        k => panic!("expected HATCH, got {k:?}"),
+    }
+}
+
+const FILL: Color = Color::Rgb {
+    r: 0x12,
+    g: 0x34,
+    b: 0x56,
+};
+
+#[test]
+fn filled_dgn_shape_gets_a_true_colour_hatch_before_its_outline() {
+    let shape = dgn(square(0.0, 2.0), 6, Some(0x12_3456));
+    let list = written(shape.clone(), DxfVersion::R2018);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(hatch_loops(&list[0]).len(), 1);
+    assert_eq!(list[0].color, FILL);
+    assert!(matches!(list[1].kind, EntityKind::Polyline { .. }));
+    assert_eq!(list[1].color, Color::aci(3));
+    assert_eq!(written(shape, DxfVersion::R12).len(), 1);
+    assert_eq!(
+        written(dgn(square(0.0, 2.0), 6, None), DxfVersion::R2018).len(),
+        1
+    );
+    let filled_line = dgn(line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)), 3, Some(0x12_3456));
+    assert_eq!(written(filled_line, DxfVersion::R2018).len(), 1);
+}
+
+#[test]
+fn filled_dgn_ellipse_hatch_has_an_ellipse_edge_also_inside_a_cell() {
+    let ellipse = dgn(
+        Entity::new(EntityKind::Ellipse {
+            center: p(1.0, 1.0, 0.0),
+            major_axis: Vec3::new(2.0, 0.0, 0.0),
+            ratio: 0.5,
+            start_param: 0.0,
+            end_param: std::f64::consts::TAU,
+            normal: Vec3::Z,
+        }),
+        15,
+        Some(0x12_3456),
+    );
+    let cell = complex(GroupKind::Cell, vec![ellipse.clone()]);
+    for e in [ellipse, cell] {
+        let list = written(e, DxfVersion::R2018);
+        assert_eq!(list.len(), 2, "{list:?}");
+        let loops = hatch_loops(&list[0]);
+        assert!(matches!(
+            loops[0].edges.as_slice(),
+            [HatchEdge::Ellipse { ratio, .. }] if near(*ratio, 0.5)
+        ));
+        assert_eq!(list[0].color, FILL);
+        assert!(matches!(list[1].kind, EntityKind::Ellipse { .. }));
+    }
+}
+
+#[test]
+fn filled_dgn_complex_shape_hatch_is_its_bulged_loop() {
+    use std::f64::consts::PI;
+    let shape = dgn(
+        complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(-1.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+                arc(p(0.0, 0.0, 0.0), 0.0, PI, Vec3::Z),
+            ],
+        ),
+        14,
+        Some(0x12_3456),
+    );
+    let list = written(shape, DxfVersion::R2018);
+    assert_eq!(list.len(), 2, "{list:?}");
+    let loops = hatch_loops(&list[0]);
+    let [HatchEdge::Polyline { vertices, closed }] = loops[0].edges.as_slice() else {
+        panic!("{loops:?}");
+    };
+    assert!(*closed);
+    assert!(vertices.iter().any(|v| v.bulge != 0.0), "{vertices:?}");
+    assert!(matches!(
+        list[1].kind,
+        EntityKind::Polyline { closed: true, .. }
+    ));
+}
+
+#[test]
+fn cell_with_a_hole_is_one_hatch_with_an_inner_loop() {
+    let mut hole = dgn(square(1.0, 2.0), 6, None);
+    hole.props.insert("dgn.hole".into(), Value::Bool(true));
+    let solid = dgn(square(0.0, 3.0), 6, Some(0x12_3456));
+    let cell = complex(GroupKind::Cell, vec![solid.clone(), hole.clone()]);
+    let list = written(cell, DxfVersion::R2018);
+    assert_eq!(list.len(), 3, "{list:?}");
+    let loops = hatch_loops(&list[0]);
+    assert_eq!(loops.len(), 2);
+    assert!(loops[0].external && !loops[1].external);
+    assert_eq!(list[0].color, FILL);
+    let bare = complex(
+        GroupKind::Cell,
+        vec![dgn(square(0.0, 3.0), 6, None), hole.clone()],
+    );
+    assert_eq!(written(bare, DxfVersion::R2018).len(), 2);
+    let mut filled_hole = hole;
+    filled_hole
+        .props
+        .insert("dgn.fill_rgb".into(), Value::Int(0x12_3456));
+    let only_holes = complex(GroupKind::Cell, vec![filled_hole]);
+    let list = written(only_holes, DxfVersion::R2018);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(hatch_loops(&list[0]).len(), 1);
+}
+
+#[test]
+fn hole_ellipse_in_a_cell_is_an_inner_ellipse_loop() {
+    let mut hole = dgn(
+        Entity::new(EntityKind::Ellipse {
+            center: p(1.5, 1.5, 0.0),
+            major_axis: Vec3::new(1.0, 0.0, 0.0),
+            ratio: 0.5,
+            start_param: 0.0,
+            end_param: std::f64::consts::TAU,
+            normal: Vec3::Z,
+        }),
+        15,
+        None,
+    );
+    hole.props.insert("dgn.hole".into(), Value::Bool(true));
+    let solid = dgn(square(0.0, 3.0), 6, Some(0x12_3456));
+    let list = written(
+        complex(GroupKind::Cell, vec![solid, hole]),
+        DxfVersion::R2018,
+    );
+    assert_eq!(list.len(), 3, "{list:?}");
+    let loops = hatch_loops(&list[0]);
+    assert_eq!(loops.len(), 2);
+    assert!(!loops[1].external);
+    assert!(matches!(
+        loops[1].edges.as_slice(),
+        [HatchEdge::Ellipse { .. }]
+    ));
+}
+
+#[test]
+fn hole_cell_after_a_clockwise_shape_has_up_normal_and_true_bulges() {
+    use std::f64::consts::PI;
+    let mut cw = square(0.0, 3.0);
+    if let EntityKind::Polyline { vertices, .. } = &mut cw.kind {
+        vertices.reverse();
+    }
+    let solid = dgn(cw, 6, Some(0x12_3456));
+    let mut hole = dgn(
+        complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(0.5, 1.5, 0.0), p(2.5, 1.5, 0.0)),
+                arc(p(1.5, 1.5, 0.0), 0.0, PI, Vec3::Z),
+            ],
+        ),
+        14,
+        None,
+    );
+    hole.props.insert("dgn.hole".into(), Value::Bool(true));
+    let list = written(
+        complex(GroupKind::Cell, vec![solid, hole]),
+        DxfVersion::R2018,
+    );
+    let EntityKind::Hatch { normal, loops, .. } = &list[0].kind else {
+        panic!("{list:?}");
+    };
+    assert!(near(normal.z, 1.0), "{normal:?}");
+    let [HatchEdge::Polyline { vertices, .. }] = loops[1].edges.as_slice() else {
+        panic!("{loops:?}");
+    };
+    let n = vertices.len();
+    let (i, v) = vertices
+        .iter()
+        .enumerate()
+        .find(|(_, v)| v.bulge != 0.0)
+        .expect("bulged segment");
+    let dx = vertices[(i + 1) % n].position.x - v.position.x;
+    // The arc runs above its chord (y > 1.5): clockwise when going +x.
+    assert!(v.bulge * dx < 0.0, "{vertices:?}");
+}
+
+#[test]
+fn vertical_filled_complex_shape_hatch_lies_in_its_plane() {
+    let shape = dgn(
+        complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(0.0, 0.0, 0.0), p(2.0, 0.0, 0.0)),
+                line(p(2.0, 0.0, 0.0), p(2.0, 0.0, 2.0)),
+                line(p(2.0, 0.0, 2.0), p(0.0, 0.0, 0.0)),
+            ],
+        ),
+        14,
+        Some(0x12_3456),
+    );
+    let list = written(shape, DxfVersion::R2018);
+    let EntityKind::Hatch { normal, .. } = &list[0].kind else {
+        panic!("{list:?}");
+    };
+    assert!(near(normal.y.abs(), 1.0), "{normal:?}");
+}
+
+#[test]
+fn filled_complex_shape_with_gaps_is_filled_with_its_points_joined() {
+    let shape = dgn(
+        complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(0.0, 0.0, 0.0), p(2.0, 0.0, 0.0)),
+                line(p(2.0, 1.0, 0.0), p(2.0, 2.0, 0.0)),
+                line(p(2.0, 2.0, 0.0), p(0.0, 0.0, 0.0)),
+            ],
+        ),
+        14,
+        Some(0x12_3456),
+    );
+    let list = written(shape, DxfVersion::R2018);
+    let [HatchEdge::Polyline { vertices, .. }] = hatch_loops(&list[0])[0].edges.as_slice() else {
+        panic!("{list:?}");
+    };
+    let got: Vec<_> = vertices
+        .iter()
+        .map(|v| (v.position.x, v.position.y))
+        .collect();
+    assert_eq!(got, [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]);
+}
+
+#[test]
+fn by_level_and_by_cell_fills_are_bylayer_and_byblock_hatches() {
+    for (index, color) in [
+        (0xffff_ffff_i64, Color::ByLayer),
+        (0xffff_fffe, Color::ByBlock),
+    ] {
+        let mut shape = dgn(square(0.0, 2.0), 6, None);
+        shape
+            .props
+            .insert("dgn.fill_color".into(), Value::Int(index));
+        let list = written(shape, DxfVersion::R2018);
+        assert_eq!(list.len(), 2, "{list:?}");
+        hatch_loops(&list[0]);
+        assert_eq!(list[0].color, color);
+    }
+    let mut extended = dgn(square(0.0, 2.0), 6, None);
+    extended
+        .props
+        .insert("dgn.fill_color".into(), Value::Int(300));
+    assert_eq!(written(extended, DxfVersion::R2018).len(), 1);
+}
+
+#[test]
+fn holes_at_a_block_top_level_cut_its_filled_solids() {
+    let mut hole = dgn(square(1.0, 2.0), 6, Some(0x12_3456));
+    hole.props.insert("dgn.hole".into(), Value::Bool(true));
+    let solid = dgn(square(0.0, 3.0), 6, Some(0x12_3456));
+    let mut doc = Document::default();
+    doc.blocks
+        .push(Block::new("CELL").with_entities(vec![solid, hole]));
+    let text = cadkit_dxf::write(&doc, DxfVersion::R2018).unwrap();
+    let back = read(text.as_bytes());
+    let block = back.blocks.iter().find(|b| b.name == "CELL").unwrap();
+    let hatches: Vec<_> = block
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, EntityKind::Hatch { .. }))
+        .collect();
+    assert_eq!(hatches.len(), 1, "{:?}", block.entities);
+    let loops = hatch_loops(hatches[0]);
+    assert!(loops.len() == 2 && loops[0].external && !loops[1].external);
+    assert_eq!(block.entities.len(), 3);
+}
+
+fn is_hatch(e: &Entity) -> bool {
+    matches!(e.kind, EntityKind::Hatch { .. })
+}
+
+fn loop_vertices(l: &HatchLoop) -> Vec<(f64, f64, f64)> {
+    let [HatchEdge::Polyline { vertices, .. }] = l.edges.as_slice() else {
+        panic!("{l:?}")
+    };
+    vertices
+        .iter()
+        .map(|v| (v.position.x, v.position.y, v.bulge))
+        .collect()
+}
+
+#[test]
+fn cell_placing_shared_cells_with_holes_fills_once_after_the_rest() {
+    let filled_hole = |a, b| {
+        let mut h = dgn(square(a, b), 6, Some(0x12_3456));
+        h.props.insert("dgn.hole".into(), Value::Bool(true));
+        h
+    };
+    let mut doc = Document::default();
+    doc.blocks.push(Block::new("SOLID").with_entities(vec![dgn(
+        square(0.0, 9.0),
+        6,
+        Some(0x12_3456),
+    )]));
+    doc.blocks.push(
+        Block::new("HOLES").with_entities(vec![filled_hole(1.0, 2.0), filled_hole(4.0, 5.0)]),
+    );
+    doc.blocks.push(Block::new("SYMBOL").with_entities(vec![dgn(
+        square(0.0, 1.0),
+        6,
+        Some(0x65_4321),
+    )]));
+    let at = p(100.0, 0.0, 0.0);
+    let cell = complex(
+        GroupKind::Cell,
+        vec![Entity::insert("SOLID", at), Entity::insert("HOLES", at)],
+    );
+    let plain = complex(GroupKind::Cell, vec![Entity::insert("SYMBOL", at)]);
+    let after = line(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0));
+    doc.models
+        .push(Model::new("Model", ModelKind::Model).with_entities(vec![cell, plain, after]));
+    let back = read(
+        cadkit_dxf::write(&doc, DxfVersion::R2018)
+            .unwrap()
+            .as_bytes(),
+    );
+    let last = back.models[0].entities.last().unwrap();
+    let loops = hatch_loops(last);
+    assert_eq!(loops.len(), 3, "{loops:?}");
+    assert!(loops[0].external && !loops[1].external && !loops[2].external);
+    assert_eq!(loop_vertices(&loops[1])[0], (101.0, 1.0, 0.0));
+    assert_eq!(last.color, FILL);
+    let hatches = |name: &str| {
+        let b = back.blocks.iter().find(|b| b.name == name).unwrap();
+        b.entities.iter().filter(|e| is_hatch(e)).count()
+    };
+    assert_eq!(
+        (hatches("SOLID"), hatches("HOLES"), hatches("SYMBOL")),
+        (0, 0, 1)
+    );
+}
+
+fn hole_of(mut e: Entity) -> Entity {
+    e.props.insert("dgn.hole".into(), Value::Bool(true));
+    e
+}
+
+fn scaled_insert(block: &str, at: Point3, sx: f64) -> Entity {
+    let mut e = Entity::insert(block, at);
+    if let EntityKind::Insert { scale, .. } = &mut e.kind {
+        scale.x = sx;
+    }
+    e
+}
+
+fn write_back(blocks: Vec<Block>, model: Vec<Entity>) -> Document {
+    let mut doc = Document::default();
+    doc.blocks = blocks;
+    doc.models
+        .push(Model::new("Model", ModelKind::Model).with_entities(model));
+    read(
+        cadkit_dxf::write(&doc, DxfVersion::R2018)
+            .unwrap()
+            .as_bytes(),
+    )
+}
+
+fn hatches_in<'d>(doc: &'d Document, block: Option<&str>) -> Vec<&'d Entity> {
+    let list = match block {
+        Some(name) => &doc.blocks.iter().find(|b| b.name == name).unwrap().entities,
+        None => &doc.models[0].entities,
+    };
+    list.iter().filter(|e| is_hatch(e)).collect()
+}
+
+#[test]
+fn shared_cell_placed_in_the_model_keeps_its_hole_hatch() {
+    let back = write_back(
+        vec![
+            Block::new("CELL").with_entities(vec![
+                dgn(square(0.0, 3.0), 6, Some(0x12_3456)),
+                hole_of(dgn(square(1.0, 2.0), 6, None)),
+            ]),
+            Block::new("SYM").with_entities(vec![dgn(square(0.0, 1.0), 6, Some(0x12_3456))]),
+        ],
+        vec![
+            Entity::insert("CELL", p(0.0, 0.0, 0.0)),
+            Entity::insert("SYM", p(9.0, 0.0, 0.0)),
+        ],
+    );
+    let cell = hatches_in(&back, Some("CELL"));
+    assert_eq!(cell.len(), 1);
+    assert_eq!(hatch_loops(cell[0]).len(), 2);
+    assert_eq!(hatches_in(&back, Some("SYM")).len(), 1);
+    assert!(hatches_in(&back, None).is_empty());
+}
+
+#[test]
+fn other_placements_of_a_merged_shared_cell_keep_their_fill() {
+    let back = write_back(
+        vec![
+            Block::new("SOLID").with_entities(vec![dgn(square(0.0, 3.0), 6, Some(0x12_3456))]),
+            Block::new("HOLES").with_entities(vec![hole_of(dgn(square(1.0, 2.0), 6, None))]),
+        ],
+        vec![
+            complex(
+                GroupKind::Cell,
+                vec![
+                    Entity::insert("SOLID", p(0.0, 0.0, 0.0)),
+                    Entity::insert("HOLES", p(0.0, 0.0, 0.0)),
+                ],
+            ),
+            complex(
+                GroupKind::Cell,
+                vec![Entity::insert("SOLID", p(100.0, 0.0, 0.0))],
+            ),
+            Entity::insert("SOLID", p(200.0, 0.0, 0.0)),
+        ],
+    );
+    assert!(hatches_in(&back, Some("SOLID")).is_empty());
+    let model = hatches_in(&back, None);
+    let firsts: Vec<_> = model
+        .iter()
+        .map(|h| (hatch_loops(h).len(), loop_vertices(&hatch_loops(h)[0])[0]))
+        .collect();
+    assert_eq!(
+        firsts,
+        vec![
+            (1, (100.0, 0.0, 0.0)),
+            (1, (200.0, 0.0, 0.0)),
+            (2, (0.0, 0.0, 0.0))
+        ]
+    );
+}
+
+#[test]
+fn merged_shared_cell_does_not_take_the_shared_cells_it_places() {
+    let back = write_back(
+        vec![
+            Block::new("B").with_entities(vec![
+                dgn(square(0.0, 3.0), 6, Some(0x12_3456)),
+                hole_of(dgn(square(1.0, 2.0), 6, None)),
+            ]),
+            Block::new("A").with_entities(vec![
+                hole_of(dgn(square(5.0, 6.0), 6, None)),
+                Entity::insert("B", p(0.0, 0.0, 0.0)),
+            ]),
+            Block::new("S").with_entities(vec![dgn(square(4.0, 7.0), 6, Some(0x12_3456))]),
+        ],
+        vec![complex(
+            GroupKind::Cell,
+            vec![
+                Entity::insert("A", p(0.0, 0.0, 0.0)),
+                Entity::insert("S", p(0.0, 0.0, 0.0)),
+            ],
+        )],
+    );
+    let b = hatches_in(&back, Some("B"));
+    assert_eq!(b.len(), 1);
+    assert_eq!(hatch_loops(b[0]).len(), 2);
+    let model = hatches_in(&back, None);
+    assert_eq!(model.len(), 1);
+    assert_eq!(hatch_loops(model[0]).len(), 2);
+}
+
+#[test]
+fn non_uniformly_scaled_shared_cells_keep_their_own_fills() {
+    use std::f64::consts::PI;
+    let solid = dgn(
+        complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(-1.0, 0.0, 0.0), p(1.0, 0.0, 0.0)),
+                arc(p(0.0, 0.0, 0.0), 0.0, PI, Vec3::Z),
+            ],
+        ),
+        14,
+        Some(0x12_3456),
+    );
+    let circle = Entity::new(EntityKind::Circle {
+        center: p(0.0, 0.3, 0.0),
+        radius: 0.1,
+        normal: Vec3::Z,
+    });
+    let at = p(0.0, 0.0, 0.0);
+    let back = write_back(
+        vec![
+            Block::new("SOLID").with_entities(vec![solid]),
+            Block::new("HOLES").with_entities(vec![hole_of(dgn(circle, 15, None))]),
+        ],
+        vec![complex(
+            GroupKind::Cell,
+            vec![
+                scaled_insert("SOLID", at, 2.0),
+                scaled_insert("HOLES", at, 2.0),
+            ],
+        )],
+    );
+    assert!(hatches_in(&back, None).is_empty());
+    assert_eq!(hatches_in(&back, Some("SOLID")).len(), 1);
+}
+
+#[test]
+fn by_cell_fill_merged_into_a_cell_takes_the_placement_colour() {
+    let mut by_cell = dgn(square(0.0, 3.0), 6, None);
+    by_cell
+        .props
+        .insert("dgn.fill_color".into(), Value::Int(0xffff_fffe));
+    let solid_at = Entity::insert("SOLID", p(0.0, 0.0, 0.0)).with_color(Color::aci(1));
+    let back = write_back(
+        vec![
+            Block::new("SOLID").with_entities(vec![by_cell]),
+            Block::new("HOLES").with_entities(vec![hole_of(dgn(square(1.0, 2.0), 6, None))]),
+        ],
+        vec![complex(
+            GroupKind::Cell,
+            vec![solid_at, Entity::insert("HOLES", p(0.0, 0.0, 0.0))],
+        )],
+    );
+    let model = hatches_in(&back, None);
+    assert_eq!(model.len(), 1);
+    assert_eq!(model[0].color, Color::aci(1));
+}
+
+#[test]
+fn invisible_placements_draw_no_merged_or_moved_fill() {
+    let hidden = |block: &str, at| {
+        let mut e = Entity::insert(block, at);
+        e.visible = false;
+        e
+    };
+    let back = write_back(
+        vec![
+            Block::new("SOLID").with_entities(vec![dgn(square(0.0, 3.0), 6, Some(0x12_3456))]),
+            Block::new("HOLES").with_entities(vec![hole_of(dgn(square(1.0, 2.0), 6, None))]),
+        ],
+        vec![
+            complex(
+                GroupKind::Cell,
+                vec![
+                    Entity::insert("SOLID", p(0.0, 0.0, 0.0)),
+                    Entity::insert("HOLES", p(0.0, 0.0, 0.0)),
+                ],
+            ),
+            hidden("SOLID", p(100.0, 0.0, 0.0)),
+            complex(
+                GroupKind::Cell,
+                vec![
+                    Entity::insert("SOLID", p(300.0, 0.0, 0.0)),
+                    hidden("HOLES", p(300.0, 0.0, 0.0)),
+                ],
+            ),
+        ],
+    );
+    let firsts: Vec<_> = hatches_in(&back, None)
+        .iter()
+        .map(|h| (hatch_loops(h).len(), loop_vertices(&hatch_loops(h)[0])[0]))
+        .collect();
+    assert_eq!(firsts, vec![(1, (300.0, 0.0, 0.0)), (2, (0.0, 0.0, 0.0))]);
+}
+
+#[test]
+fn by_cell_fill_of_a_by_level_placement_is_on_the_placement_level() {
+    let mut by_cell = on_layer(dgn(square(0.0, 3.0), 6, None), "SOLID-LEVEL");
+    by_cell
+        .props
+        .insert("dgn.fill_color".into(), Value::Int(0xffff_fffe));
+    let by_level = |at, layer: &str| {
+        Entity::insert("SOLID", at)
+            .with_color(Color::ByLayer)
+            .on_layer(layer)
+    };
+    let back = write_back(
+        vec![
+            Block::new("SOLID").with_entities(vec![by_cell]),
+            Block::new("HOLES").with_entities(vec![hole_of(dgn(square(1.0, 2.0), 6, None))]),
+        ],
+        vec![
+            complex(
+                GroupKind::Cell,
+                vec![
+                    by_level(p(0.0, 0.0, 0.0), "CELL-LEVEL"),
+                    Entity::insert("HOLES", p(0.0, 0.0, 0.0)),
+                ],
+            ),
+            by_level(p(100.0, 0.0, 0.0), "OTHER-LEVEL"),
+        ],
+    );
+    let model: Vec<_> = hatches_in(&back, None)
+        .iter()
+        .map(|h| (h.layer.clone().unwrap_or_default(), h.color))
+        .collect();
+    assert_eq!(
+        model,
+        vec![
+            ("OTHER-LEVEL".to_owned(), Color::ByLayer),
+            ("CELL-LEVEL".to_owned(), Color::ByLayer)
+        ]
+    );
+}
+
+#[test]
+fn wrapped_complex_shape_fills_only_its_stored_components() {
+    let mut shape = dgn(
+        complex(
+            GroupKind::ComplexShape,
+            vec![
+                line(p(0.0, 0.0, 0.0), p(4.0, 0.0, 0.0)),
+                line(p(4.0, 0.0, 0.0), p(4.0, 4.0, 0.0)),
+                line(p(4.0, 4.0, 0.0), p(0.0, 4.0, 0.0)),
+                line(p(0.0, 4.0, 0.0), p(0.0, 0.0, 0.0)),
+            ],
+        ),
+        14,
+        Some(0x12_3456),
+    );
+    shape
+        .props
+        .insert("dgn.stored_components".into(), Value::Int(2));
+    let list = written(shape, DxfVersion::R2018);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(
+        loop_vertices(&hatch_loops(&list[0])[0]),
+        vec![(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 4.0, 0.0)]
+    );
+    let (outline, closed) = one_polyline(&list[1..]);
+    assert!(closed);
+    assert_eq!(outline.len(), 4);
+}
+
+#[test]
+fn hatch_loops_drop_repeated_points_unless_degenerate() {
+    let shape = |vertices: Vec<Vertex>| {
+        let poly = Entity::new(EntityKind::Polyline {
+            vertices,
+            closed: true,
+            normal: Vec3::Z,
+        });
+        dgn(poly, 6, Some(0x12_3456))
+    };
+    let repeated = shape(vec![
+        vtx(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        vtx(2.0, 0.0, 0.0, 0.3, 0.0, 0.0),
+        vtx(2.0, 0.0, 0.0, 0.5, 0.0, 0.0),
+        vtx(2.0, 2.0, 0.0, 0.0, 0.0, 0.0),
+        vtx(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ]);
+    let list = written(repeated, DxfVersion::R2018);
+    assert_eq!(
+        loop_vertices(&hatch_loops(&list[0])[0]),
+        vec![(0.0, 0.0, 0.0), (2.0, 0.0, 0.5), (2.0, 2.0, 0.0)]
+    );
+    let dot = shape(vec![Vertex::at(p(1.0, 1.0, 0.0)); 3]);
+    let list = written(dot, DxfVersion::R2018);
+    assert_eq!(loop_vertices(&hatch_loops(&list[0])[0]).len(), 3);
+}

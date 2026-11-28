@@ -75,6 +75,19 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- DGN ellipses (15) with property bit `0x8000` are holes (`dgn.hole`), so a hole ellipse in
+  a cell cuts its filled solids in DXF output. Fill HATCHes have a normal with `z >= 0`,
+  and an arc-less filled complex shape off the XY plane gets its own plane.
+- DGN fill (linkage `0x0041`) is resolved to `dgn.fill_rgb` and written to DXF as a HATCH
+  SOLID before the outline of filled shapes, complex shapes and ellipses at any depth (true
+  colour; ByLayer / ByBlock for by-level / by-cell fills); cells and shared-cell blocks with
+  hole shapes get one HATCH with the holes as inner loops (R2000+).
+- DXF fill HATCHes from DGN, as MicroStation draws and exports them: a cell whose shared
+  cells hold holes gets one HATCH with its own and the shared cells' solids and holes,
+  written after the rest of its space, and those shared cells draw no fill of their own; a
+  V7 complex shape whose description length wrapped is filled from the components that
+  start within the stored length (new prop `dgn.stored_components`; its outline keeps every
+  component); boundary loops lose repeated points (zero-length edges).
 - DGN V8: a repeated level table gives one layer per level id from its first entry, as
   MicroStation shows it; ids that only appear in later copies are dropped unless an element
   uses them (no more `(id, n)` layer names).

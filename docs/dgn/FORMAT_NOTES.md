@@ -235,7 +235,7 @@ records); own structural counts.
 | Bit | Reader | Evidence |
 |---|---|---|
 | `0x0800` | selects the record's point layout: set = 3D (3 doubles per point, quaternion), clear = 2D (2 doubles, angle), whatever the model header's 2D flag says | set on every private record; all 1,061,848 private lines, line strings and shapes have the 3D layout, the 27,751 of the 11 models flagged 2D included; public: Water's 66,053 records (2D model) have the 3D layout and test_dgnv8's 17 records without the bit the 2D layout in a 3D model; no counter-example. The writer sets it from the model dimension |
-| `0x8000` | `dgn.hole` on shapes (6) and complex shapes (14) only | graphic pages: one cell header (2) and one shape (6) in the private corpus, two of each in test_dgnv8 (oracle: the shape is a hole ring in a cell); shared cell definitions (`Dgn^Nm`): 107,730 nested cell headers and 2,835 ellipses carry it, without a filled sibling. A cell header is no hole, so the bit becomes `dgn.hole` only where a hole ring can be; elsewhere it stays in `dgn.properties` |
+| `0x8000` | `dgn.hole` on shapes (6), complex shapes (14) and ellipses (15) only | graphic pages: one cell header (2) and one shape (6) in the private corpus, two of each in test_dgnv8 (oracle: the shape is a hole ring in a cell); ellipses in cells with a filled shape, which MicroStation draws as holes; shared cell definitions (`Dgn^Nm`): 107,730 nested cell headers and 2,835 ellipses carry it, without a filled sibling. A cell header is no hole, so the bit becomes `dgn.hole` only where a hole ring can be; elsewhere it stays in `dgn.properties` |
 | `0x0080` | `Entity::visible = false` on V8 graphics (issue #25) | TreeText's 13,808 hidden tags, all with an empty range; no other record of the public or private corpus. That graphics other than tags are hidden by it rests on the external report (issue #25) only; see "Hidden graphics" |
 | `0x0200`, `0x0400` | kept raw | private: 1,339,377 / 1,315,435 records; related to the type-word flags `0x0080` / `0x0040` but not one to one; meaning unknown |
 | `0x1000` | kept raw; a text with it gets no range-derived length | private: 20,304 records — every shape with a fill linkage `0x0041` (20,163), 39 shapes without one and 102 texts, 101 of whose ranges are the square origin ± L (L the stored length), not the text box; public: 85,580 records and TreeText's 13,808 tags. Meaning not established |
@@ -319,7 +319,9 @@ flags (`0x10` user data), `u16 +2` linkage id. V8 zero padding ends the area. V7
 |---|---|---|
 | `0x56D2` string | `+4` u32 string id, `+8` u32 byte length (no terminator counted), `+0C` bytes (`ff fd` = UTF-16LE, else 8-bit) | model/cell/level/tag-set names, raster paths |
 | `0x56D0` dependency | `+4` u16 application id, `+6` u16 value, `+8` u8 copy option, `+9` u8 root type, `+0A` u16 root count; root type 2/3: u64 ids from `+0C`; type 9/10: 16-byte roots, id in the second half (`+14`). MicroStation 8.11 tag targets: value 1, copy option 2, root type 9, root `01 00 00 00 00 00 01 00` + id, then 28 zero bytes (56 bytes in all) | tags (`0x2717` → set, `0x2710` → target), rasters (`0x271B`) |
-| `0x0041` fill | V7: fill color byte `+8`; V8: u32 `+8` (meaning of the value unverified) | test_dgnv8, smalltest |
+| `0x0041` fill | V7: fill color byte `+8`; V8 (`+4` u16 kind 8, `+6` u16 mode 0 = solid): u32 `+8`, a color index like the header's: raw in `dgn.fill_color`, palette-resolved (0-255) in `dgn.fill_rgb` (`0xRRGGBB`; extended indexes > 255 get none; `0xFFFFFFFF` by level and `0xFFFFFFFE` by cell keep only `dgn.fill_color`). MicroStation fills only closed elements carrying it: shapes (6), complex shapes (14), full ellipses (15), at any depth (cells, shared-cell definitions), in the element's own fill color; lines (3) with the linkage and complex components are not filled; hole shapes in a cell cut its filled solids, and a cell of filled holes without a filled solid is drawn filled. When the shared cells a cell places (35) hold holes, their solids and holes count as the cell's: one area, drawn and exported after the rest of the model, and the shared cells add no fill of their own | test_dgnv8, smalltest; MicroStation oracle (B3): its DXF export of 9 private files has one HATCH/SOLID per such element and one multi-loop HATCH per hole cell, BYLAYER/BYBLOCK hatches for by-level/by-cell fills, the same fill colors up to its ACI mapping; one private V7 file has two cells placing 5 and 4 shared cells (a solid in one, holes in the rest), exported as single HATCHes of 143 and 100 loops, the last two model-space entities, and a cell placing a solid shared cell and a hole shared cell, exported as one 10-loop HATCH |
+| `0x0041` gradient fill (V8) | kind 8, mode 1, 72 bytes (at least `0x28` required): `+8` u32 0, `+0x10` f64 (1.0 or 0), `+0x18` f64 angle (0), `+0x20` u16 key count (2), `+0x22` u16 1, keys of 16 bytes from `+0x28`: f64 position, then 3 colour bytes. The colour at `+8` is not the drawn one, so no `dgn.fill_rgb` is written (no HATCH); `dgn.fill_color` keeps the raw value and `dgn.fill_gradient` the keys as `[position, byte0, byte1, byte2]`. The byte order is unproven: stored `00 00 ff` / `66 66 cc` were exported by MicroStation as RGB (0,255,0) / (102,204,102), i.e. R = byte0 or byte1, G = byte2 | MicroStation oracle B8: three gradient fills in shared-cell definitions of one private 3D file, both keys of each equal; its DXF export writes gradient HATCHes (450 = 1, LINEAR) |
+| `0x0041` kind 9 (V8) | 16 bytes, `+6` u16 1, `+8` f64 (0.01); no fill colour: kept as a raw linkage (only its id in `dgn.linkage_ids`), no `dgn.fill_color` / `dgn.fill_rgb`. Any other V8 kind/mode is kept raw too | 44 linkages of one private 3D file, on lines, arcs, B-splines and a cell (not fillable) |
 | `0x7D2F` association id | `+4` u32 | GDAL |
 | `0x80D4` | `07 10 d4 80 00 02 00 00 00 00 00 00`, then `+0C` u32 code page: 1252 on every TreeText text, 1254 on the texts of Turkish MicroStation 8.11 files; taken as the text's code page | TreeText, private corpus |
 
@@ -557,6 +559,14 @@ included, and the end of the stream):
 Headers whose end changed get one aggregated `dgn.v7_complex_length_wrapped` warning per
 file (any rule above, wrapped or not), stating the first one's offset, stored words and
 count, with the number of repaired headers.
+
+MicroStation itself reads such a complex shape only up to the stored length: it fills the
+components that start before the stored end (a nested chain whole), closed by a straight
+segment; the rest is drawn as loose elements (oracle: its HATCH loops for that file have
+exactly 1179, 1687, 1692 and 673 vertices, the stored components of four wrapped shapes).
+The repaired shape keeps all components; the count of the stored ones goes to
+`dgn.stored_components` (complex shapes 14 whose end was repaired and that lose
+components), which the DXF writer uses for the fill boundary only.
 
 ## Mapping decisions
 

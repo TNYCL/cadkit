@@ -161,6 +161,17 @@ linetypes, text styles and dimension styles that are referenced but undefined ar
   closed for a shape, arcs as bulges, direction
   inferred from the meeting endpoints) with the group's own layer and symbology; a gap, a spline, a
   non-circular ellipse, another child kind or bulged parts off one plane keep the flattened output.
+* **DGN fill** (R2000+; R12 has no HATCH) - an entity with `dgn.fill_rgb` (or `dgn.fill_color` `0xFFFFFFFF` by
+  level / `0xFFFFFFFE` by cell) that is a closed DGN element (shape 6 as a closed polyline, complex shape 14, full
+  circle/ellipse 15), at any depth (model space, cells, block definitions) but not a component of a complex
+  chain/shape, gets one HATCH SOLID written just before its outline: fill color as true color (420 on R2004+,
+  nearest ACI in 62; ByLayer/ByBlock for by-level/by-cell fills), no linetype, the element's layer. Boundary: the
+  polyline, the circle/ellipse edge, or the complex shape's chained loop where gaps of any size are bridged by
+  straight segments as MicroStation fills them (`dxf.write.fill_skipped` when no planar loop can be built). A
+  group, or a block definition's top level, whose children include `dgn.hole` shapes and a filled closed solid
+  gets one HATCH instead: the filled solids as outer loops, the holes as inner loops, in the first solid's fill
+  color. Without a filled solid the holes are ordinary elements (filled when they carry a fill, as MicroStation
+  draws them). Fill on open elements (lines) and gradient fills (`dgn.fill_gradient`) are ignored.
 * **Unknown** entities are skipped with a `dxf.write.skipped` warning, except `dxf.ATTDEF` which is rebuilt from
   its props. INSERTs of undefined blocks, VIEWPORTs outside paper space, empty polylines and unusable
   splines/hatches are skipped with a warning.
