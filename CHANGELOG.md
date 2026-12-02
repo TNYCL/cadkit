@@ -77,12 +77,12 @@ All notable changes are recorded here. The format follows
 
 - DGN V8 note dimensions (type 33, dimension type 53) are read as `Leader` entities through
   their stored points from the arrow end, so DXF output has a LEADER for each, as
-  MicroStation's export does. Other dimension types stay Unknown. The native API gains
-  `ElementData::NoteDimension`: exhaustive matches on `ElementData` need a new arm.
+  MicroStation's export does. Other dimension types stay Unknown. The native representation of a note uses
+  its type-33 header and a `LineString` containing the stored points.
 - DGN V8 fill linkages are read by kind and mode (`+4` / `+6`): only kind 8 mode 0 is a
   solid fill colour; gradient fills (kind 8 mode 1) keep their keys in `dgn.fill_gradient`
-  and give no `dgn.fill_rgb`; kind 9 linkages no longer produce fill props. The native API
-  gains `LinkageData::GradientFill`: exhaustive matches on `LinkageData` need a new arm.
+  and give no `dgn.fill_rgb`; kind 9 linkages no longer produce fill props. Raw V8 linkages
+  expose complete gradient keys through `Linkage::gradient_fill`.
 - DGN ellipses (15) with property bit `0x8000` are holes (`dgn.hole`), so a hole ellipse in
   a cell cuts its filled solids in DXF output. Fill HATCHes have a normal with `z >= 0`,
   and an arc-less filled complex shape off the XY plane gets its own plane.
@@ -90,15 +90,16 @@ All notable changes are recorded here. The format follows
   (>= 1024) carry `dxf.xdata.ACAD` `1000 <family>`, `1071 0`, which the DXF writer now
   writes on STYLE records (R2000+) with the APPID registered.
 - New `ReadOptions::rsc_font_names` (pycadkit `rsc_font_names=`) names MicroStation RSC
-  fonts (< 256); mapped styles take the name and font file `<name>.shx`, as MicroStation's
-  DXF export does.
+  fonts (< 256); mapped styles take the supplied name and reference `<name>.shx`. DGN output
+  resolves the original font number in the selected seed.
 - New `ReadOptions::line_code_scale` (pycadkit `line_code_scale=`): the DGN line codes 1-7
   take MicroStation's patterns scaled by this many master units per line-code unit
   (MicroStation uses 0.006 x the view-1 width; about 9 m on metre cadastral sheets).
 - DGN fill (linkage `0x0041`) is resolved to `dgn.fill_rgb` and written to DXF as a HATCH
   SOLID before the outline of filled shapes, complex shapes and ellipses at any depth (true
   colour; ByLayer / ByBlock for by-level / by-cell fills); cells and shared-cell blocks with
-  hole shapes get one HATCH with the holes as inner loops (R2000+).
+  hole shapes combine coplanar loops only (R2000+). INSERT arrays retain each placement
+  of an absorbed fill. Shared-cell expansion is checked against a document-wide work limit.
 - DXF fill HATCHes from DGN, as MicroStation draws and exports them: a cell whose shared
   cells hold holes gets one HATCH with its own and the shared cells' solids and holes,
   written after the rest of its space, and those shared cells draw no fill of their own; a
@@ -109,14 +110,15 @@ All notable changes are recorded here. The format follows
   MicroStation shows it; ids that only appear in later copies are dropped unless an element
   uses them (no more `(id, n)` layer names).
 - DGN V8: level flags set the layer state: `0x00200000` on, `0x40000000` frozen,
-  `0x00400000` plottable, `0x10000000` locked (DXF LAYER codes 62 sign, 70, 290).
-- DXF writer: DGN complex chains and shapes whose parts meet end to end (within 1e-3 of the
-  group's size) are written as one LWPOLYLINE (closed for shapes, arcs as bulges, the
+  `0x00400000` plottable, `0x10000000` locked (DXF LAYER codes 62 sign, 70, 290). New
+  V8 levels carry their requested state, including visible and plottable defaults.
+- DXF writer: DGN complex chains and shapes whose parts share endpoints within floating-point
+  round-off are written as one LWPOLYLINE (closed for shapes, arcs as bulges, the
   header's layer and symbology) instead of one entity per part; groups with real gaps,
   splines, non-circular ellipses or bulged parts off one plane keep the per-part output.
 - DGN V8: the model global origin is read from the model header at `0x70` (was `0xC8`,
   zero in every sample); files with a non-zero global origin now map to MicroStation's
-  coordinates (for example shifted by (500000, 1000000) m).
+  coordinates.
 - DGN V8 text payloads, V8 text tag values and V8 string linkages (`fe ff`) starting with a
   UTF-16 byte-order mark decode as UTF-16 (LE / BE) when the rest is clean UTF-16 (even
   length, at most one trailing NUL, no lone surrogate, no control character but tab/CR/LF);
@@ -124,8 +126,8 @@ All notable changes are recorded here. The format follows
   8-bit code page text.
 - DGN V7 text, V8 text payloads, V8 text tag values and V8 string linkages starting with a
   UTF-8 byte-order mark `ef bb bf` followed by valid UTF-8 decode as UTF-8 instead of `ï»¿`
-  plus mojibake. V7 tag values are not covered. New `StringEncoding` variants `Utf8`
-  (`"utf-8"` in props) and `Utf16Be` (`"utf-16be"`) report them.
+  plus mojibake. V7 tag values are not covered. `TextData::encoding_name` and
+  `dgn.text_encoding` report the precise BOM encoding.
 - `cadkit-wasm`: passing a value of the wrong type where a string is expected
   (`doc.toDxf(123)`) trapped the module; byte inputs accept `ArrayBuffer`, typed arrays and
   `DataView`.

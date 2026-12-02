@@ -1027,6 +1027,20 @@ fn circular_ellipse_and_long_arc_children_become_bulges() {
 }
 
 #[test]
+fn long_chain_preserves_a_half_metre_gap() {
+    let at = |x| p(x, 0.0, 0.0);
+    let segments = vec![line(at(0.0), at(500.0)), line(at(500.5), at(1000.0))];
+    let output = written(
+        complex(GroupKind::ComplexChain, segments.clone()),
+        DxfVersion::R2018,
+    );
+    assert_eq!(output.len(), segments.len());
+    for (got, original) in output.iter().zip(segments) {
+        assert_eq!(got.kind, original.kind);
+    }
+}
+
+#[test]
 fn complex_chain_with_a_gap_or_a_spline_keeps_its_children() {
     let gap = complex(
         GroupKind::ComplexChain,
@@ -1998,4 +2012,97 @@ fn hatch_loops_drop_repeated_points_unless_degenerate() {
     let dot = shape(vec![Vertex::at(p(1.0, 1.0, 0.0)); 3]);
     let list = written(dot, DxfVersion::R2018);
     assert_eq!(loop_vertices(&hatch_loops(&list[0])[0]).len(), 3);
+}
+
+#[test]
+fn holes_cut_only_solids_in_the_same_plane() {
+    let raised = |a, b| {
+        Entity::polyline(
+            [(a, a), (b, a), (b, b), (a, b)].map(|(x, y)| p(x, y, 4.0)),
+            true,
+        )
+    };
+    let shapes = vec![
+        dgn(square(0.0, 5.0), 6, Some(0x123456)),
+        hole_of(dgn(raised(1.0, 2.0), 6, None)),
+        dgn(raised(0.0, 5.0), 6, Some(0x654321)),
+    ];
+    let output = write_back(vec![], vec![complex(GroupKind::Cell, shapes)]);
+    let fills = hatches_in(&output, None);
+    assert_eq!(fills.len(), 2);
+    for (fill, z, count) in [(fills[0], 0.0, 1), (fills[1], 4.0, 2)] {
+        let loops = hatch_loops(fill);
+        assert_eq!(loops.len(), count);
+        for boundary in loops {
+            let HatchEdge::Polyline { vertices, .. } = &boundary.edges[0] else {
+                panic!("polyline")
+            };
+            assert!(vertices.iter().all(|v| v.position.z == z));
+        }
+    }
+}
+
+fn shared_fill_array(rows: u16, columns: u16) -> Document {
+    let at = p(0.0, 0.0, 0.0);
+    let mut array = Entity::insert("SOLID", p(100.0, 0.0, 0.0));
+    if let EntityKind::Insert {
+        rows: r,
+        columns: c,
+        row_spacing,
+        column_spacing,
+        ..
+    } = &mut array.kind
+    {
+        *r = rows.into();
+        *c = columns.into();
+        *row_spacing = 20.0;
+        *column_spacing = 10.0;
+    }
+    let mut doc = Document::default();
+    doc.blocks = vec![
+        Block::new("SOLID").with_entities(vec![dgn(square(0.0, 5.0), 6, Some(0x123456))]),
+        Block::new("HOLES").with_entities(vec![hole_of(dgn(square(1.0, 2.0), 6, None))]),
+    ];
+    let cell = complex(
+        GroupKind::Cell,
+        vec![Entity::insert("SOLID", at), Entity::insert("HOLES", at)],
+    );
+    doc.models
+        .push(Model::new("Model", ModelKind::Model).with_entities(vec![cell, array]));
+    doc
+}
+
+#[test]
+fn every_array_member_retains_the_absorbed_block_fill() {
+    let (text, warnings) =
+        cadkit_dxf::write_with_report(&shared_fill_array(2, 2), DxfVersion::R2018).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let doc = read(text.as_bytes());
+    let fills = hatches_in(&doc, None);
+    assert_eq!(fills.len(), 5);
+    assert_eq!(hatch_loops(fills[4]).len(), 2);
+    let origins: Vec<_> = fills[..4]
+        .iter()
+        .map(|e| loop_vertices(&hatch_loops(e)[0])[0])
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            (100., 0., 0.),
+            (110., 0., 0.),
+            (100., 20., 0.),
+            (110., 20., 0.)
+        ]
+    );
+}
+
+#[test]
+fn shared_fill_arrays_respect_the_document_work_limit() {
+    assert!(matches!(
+        cadkit_dxf::write(&shared_fill_array(2048, 2048), DxfVersion::R2018),
+        Err(Error::LimitExceeded {
+            limit: LimitKind::Work,
+            ..
+        })
+    ));
 }

@@ -53,27 +53,21 @@ impl TextDecoder {
 /// How a string was stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringEncoding {
-    /// UTF-16LE after the `ff fd` marker or an `ff fe` byte-order mark.
+    /// 16-bit text after the `ff fd` marker or a UTF-16 byte-order mark.
     Utf16,
     /// `ff fe 01 00` marker followed by 8-bit code page text.
     MarkedCodePage,
-    /// Plain 8-bit code page text (ASCII-only text also lands here).
+    /// Byte-oriented text, including UTF-8 after a byte-order mark.
     CodePage,
-    /// `ef bb bf` byte-order mark followed by UTF-8.
-    Utf8,
-    /// `fe ff` byte-order mark followed by UTF-16BE.
-    Utf16Be,
 }
 
 impl StringEncoding {
-    /// Stable name used in props.
+    /// Native encoding category. `TextData::encoding_name` also distinguishes Unicode BOMs.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Utf16 => "utf-16le",
             Self::MarkedCodePage => "marked-codepage",
             Self::CodePage => "codepage",
-            Self::Utf8 => "utf-8",
-            Self::Utf16Be => "utf-16be",
         }
     }
 }
@@ -196,22 +190,13 @@ fn strict_utf16_after_bom(bytes: &[u8]) -> Option<(String, StringEncoding)> {
     let s = String::from_utf16(&units).ok()?;
     (!s.chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')))
-    .then_some((
-        s,
-        if le {
-            StringEncoding::Utf16
-        } else {
-            StringEncoding::Utf16Be
-        },
-    ))
+    .then_some((s, StringEncoding::Utf16))
 }
 
-fn utf8_after_bom(bytes: &[u8]) -> Option<String> {
+pub(crate) fn utf8_after_bom(bytes: &[u8]) -> Option<&str> {
     let rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf])?;
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-    std::str::from_utf8(rest.get(..end)?)
-        .ok()
-        .map(str::to_owned)
+    std::str::from_utf8(rest.get(..end)?).ok()
 }
 
 /// Decodes a V8 string linkage payload (level, model, cell and tag set names, unit
@@ -245,7 +230,7 @@ pub(crate) fn decode_dgn_string(
         return decoded;
     }
     if let Some(s) = utf8_after_bom(bytes) {
-        return (s, StringEncoding::Utf8);
+        return (s.to_owned(), StringEncoding::CodePage);
     }
     (decode_8bit(bytes, enc), StringEncoding::CodePage)
 }
@@ -260,7 +245,7 @@ pub(crate) fn decode_v7_text(
     let enc = enc.into();
     let Some(rest) = bytes.strip_prefix(&[0xff, 0xfd]) else {
         if let Some(s) = utf8_after_bom(bytes) {
-            return (s, StringEncoding::Utf8);
+            return (s.to_owned(), StringEncoding::CodePage);
         }
         return (decode_8bit(bytes, enc), StringEncoding::CodePage);
     };
@@ -461,9 +446,9 @@ mod tests {
         }
         assert_eq!(
             decode_dgn_string(&be, w),
-            ("Đồi".to_string(), StringEncoding::Utf16Be)
+            ("Đồi".to_string(), StringEncoding::Utf16)
         );
-        assert_eq!(decode_linkage_string(&be, w).1, StringEncoding::Utf16Be);
+        assert_eq!(decode_linkage_string(&be, w).1, StringEncoding::Utf16);
         for bad in [
             &[0xff, 0xfe, b'A', 0, b'B'][..],
             &[0xff, 0xfe, 0x00, 0xd8, b'A', 0],
@@ -480,11 +465,11 @@ mod tests {
         u8b.push(0);
         assert_eq!(
             decode_dgn_string(&u8b, w),
-            ("Đồi".to_string(), StringEncoding::Utf8)
+            ("Đồi".to_string(), StringEncoding::CodePage)
         );
         assert_eq!(
             decode_v7_text(&u8b, w),
-            ("Đồi".to_string(), StringEncoding::Utf8)
+            ("Đồi".to_string(), StringEncoding::CodePage)
         );
         let bad8 = [0xef, 0xbb, 0xbf, 0xc3, 0x28];
         assert_eq!(

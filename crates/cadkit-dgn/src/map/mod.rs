@@ -421,6 +421,15 @@ impl Mapper {
             .unwrap_or_else(|| format!("DGN_FONT_{f}"))
     }
 
+    fn record_font(&self, props: &mut Props, number: u32) {
+        props.insert("dgn.font_number".into(), Value::Int(i64::from(number)));
+        if number < 256
+            && let Some(alias) = self.rsc_font_names.get(&number)
+        {
+            props.insert("dgn.rsc_font_alias".into(), Value::Text(alias.clone()));
+        }
+    }
+
     /// Tag set definitions as `props["dgn.tag_sets"]` (the model has no table for them).
     ///
     /// Shape (positional lists, see FORMAT_NOTES "Tag sets in props"):
@@ -596,14 +605,15 @@ impl Mapper {
                     EntityKind::Line { start: s, end: e }
                 }
             }
+            ElementData::LineString { points } if item.el.header.type_code == 33 => {
+                EntityKind::Leader {
+                    vertices: points.iter().map(|p| xf.pt(*p)).collect(),
+                    arrowhead: true,
+                }
+            }
             ElementData::LineString { points } => polyline(points, xf, false),
             ElementData::Shape { points } => polyline(points, xf, true),
             ElementData::Curve { points } => curve(points, xf),
-            // MicroStation exports a note dimension as a LEADER through its points (oracle B5).
-            ElementData::NoteDimension { points } => EntityKind::Leader {
-                vertices: points.iter().map(|p| xf.pt(*p)).collect(),
-                arrowhead: true,
-            },
             ElementData::BSplinePoles { points } if node.children.is_empty() => {
                 EntityKind::Spline {
                     degree: 3.min(points.len().saturating_sub(1)) as u32,
@@ -778,11 +788,10 @@ impl Mapper {
                     "dgn.justification".into(),
                     Value::Int(i64::from(t.justification)),
                 );
-                e.props
-                    .insert("dgn.font_number".into(), Value::Int(i64::from(t.font)));
+                self.record_font(&mut e.props, t.font);
                 e.props.insert(
                     "dgn.text_encoding".into(),
-                    Value::Text(t.encoding.as_str().into()),
+                    Value::Text(t.encoding_name().into()),
                 );
             }
             ElementData::TextNode(t) => {
@@ -1167,7 +1176,7 @@ impl Mapper {
         // V7 tags and hidden V8 tags without a text size have no usable presentation.
         let display = (t.size[1] > 0.0 && t.size[0] > 0.0).then(|| {
             self.used_fonts.insert(t.font);
-            props.insert("dgn.font_number".into(), Value::Int(i64::from(t.font)));
+            self.record_font(&mut props, t.font);
             props.insert(
                 "dgn.justification".into(),
                 Value::Int(i64::from(t.justification)),
@@ -1310,9 +1319,15 @@ fn linkage_props(el: &Element, pal: &[[u8; 3]; 256], p: &mut Props) {
                 }
             }
             // No `dgn.fill_rgb`: the drawn colour is in the keys, whose byte order is unproven.
-            LinkageData::GradientFill { color, keys } => {
-                p.insert("dgn.fill_color".into(), Value::Int(i64::from(*color)));
-                let keys = keys.iter().map(|(pos, rgb)| {
+            LinkageData::Raw => {
+                let Some(gradient) = l.gradient_fill() else {
+                    continue;
+                };
+                p.insert(
+                    "dgn.fill_color".into(),
+                    Value::Int(i64::from(gradient.color)),
+                );
+                let keys = gradient.keys.iter().map(|(pos, rgb)| {
                     let mut k = vec![Value::Float(*pos)];
                     k.extend(rgb.iter().map(|c| Value::Int(i64::from(*c))));
                     Value::List(k)
@@ -2150,7 +2165,7 @@ mod tests {
             color: 3,
             ..ElementHeader::default()
         };
-        let dim = ElementData::NoteDimension {
+        let dim = ElementData::LineString {
             points: vec![[0.0, 0.0, 0.0], [2000.0, 1000.0, 0.0]],
         };
         let e = m
@@ -2402,10 +2417,13 @@ mod tests {
         linkage_props(&el, &pal, &mut p);
         assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(300)));
         assert!(!p.contains_key("dgn.fill_rgb"));
-        el.linkages[0].data = LinkageData::GradientFill {
-            color: 0,
-            keys: vec![(0.0, [0, 0, 255])],
-        };
+        el.linkages[0].data = LinkageData::Raw;
+        let mut bytes = vec![0; 0x38];
+        bytes[4] = 8;
+        bytes[6] = 1;
+        bytes[0x20] = 1;
+        bytes[0x32] = 255;
+        el.linkages[0].bytes = bytes;
         let mut p = Props::new();
         linkage_props(&el, &pal, &mut p);
         assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(0)));

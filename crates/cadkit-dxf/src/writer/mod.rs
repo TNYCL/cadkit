@@ -141,7 +141,7 @@ pub(crate) struct Writer<'a> {
     /// Explicit `$DWGCODEPAGE` override for legacy 8-bit DXF output.
     pub dwg_codepage: Option<&'static str>,
     pub no_fill: bool,
-    pub block_index: HashMap<&'a str, &'a cadkit_core::Block>,
+    block_index: HashMap<&'a str, fill::FillBlock<'a>>,
     pub absorbed_fills: HashSet<String>,
     pub late_fills: String,
     pub merging_blocks: HashSet<String>,
@@ -343,7 +343,7 @@ fn write_with_codepage(
         }
         .to_owned(),
     };
-    let text = w.run();
+    let text = w.run()?;
     Ok((text, w.warnings))
 }
 
@@ -583,10 +583,10 @@ impl Writer<'_> {
         (model, layouts)
     }
 
-    fn run(&mut self) -> String {
+    fn run(&mut self) -> Result<String> {
         let doc = self.doc;
         self.collect_references();
-        self.plan_cell_fills();
+        self.plan_cell_fills()?;
         let (mut model, mut layouts) = self.plan_spaces(doc);
 
         // Handles that are referenced before they are written.
@@ -734,7 +734,7 @@ impl Writer<'_> {
             all.push_str(&o.buf);
         }
         all.push_str("  0\r\nEOF\r\n");
-        all
+        Ok(all)
     }
 
     fn write_block_shell(

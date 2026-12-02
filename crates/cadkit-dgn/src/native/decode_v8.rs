@@ -477,13 +477,16 @@ impl Decoder<'_> {
             return None;
         }
         let count = usize::from(le::u8_at(self.b, DIM_POINT_COUNT)?);
-        if count < 2 || count.checked_sub(1)? * DIM_POINT_STRIDE + DIM_POINTS + 24 > self.b.len() {
+        if count < 2
+            || count > self.limits.max_vertices as usize
+            || count.checked_sub(1)? * DIM_POINT_STRIDE + DIM_POINTS + 24 > self.b.len()
+        {
             return None;
         }
         let points = (0..count)
             .map(|i| le::f64s::<3>(self.b, DIM_POINTS + i * DIM_POINT_STRIDE))
             .collect::<Option<Vec<_>>>()?;
-        Some(ElementData::NoteDimension { points })
+        Some(ElementData::LineString { points })
     }
 
     /// Knot / weight vectors: doubles after the 0x20-byte identification prefix
@@ -858,6 +861,23 @@ pub(crate) mod tests {
     /// the (lower-left) origin of an unrotated, non-empty text whose property bit 0x1000 is
     /// clear; otherwise the length stays unknown (estimated by the mapping).
     #[test]
+    fn exact_bom_encoding_is_available_without_extending_the_native_enum() {
+        for (bytes, label) in [
+            (&[0xef, 0xbb, 0xbf, b'A'][..], "utf-8"),
+            (&[0xfe, 0xff, 0, b'A'][..], "utf-16be"),
+            (&[0xff, 0xfe, b'A', 0][..], "utf-16le"),
+            (&[0xef, 0xbb, 0xbf, 0xff][..], "codepage"),
+        ] {
+            let raw = text_record(0, &[0.0], 0, 0, 0.0, bytes);
+            let e = decode(&raw, enc(), &lim());
+            let ElementData::Text(t) = e.data else {
+                panic!("text")
+            };
+            assert_eq!(t.encoding_name(), label);
+        }
+    }
+
+    #[test]
     fn unmeasured_text_length_comes_from_the_range() {
         let half = std::f64::consts::FRAC_PI_8;
         for rotation in [&[0.0][..], &[1.0, 0.0, 0.0, 0.0], &[-1.0, 0.0, 0.0, 0.0]] {
@@ -1051,9 +1071,18 @@ pub(crate) mod tests {
         let e = decode(&raw(note_dim(53, 2, 400)), enc(), &lim());
         assert_eq!(
             e.data,
-            ElementData::NoteDimension {
+            ElementData::LineString {
                 points: vec![[1000.0, 2000.0, 0.0], [3000.0, 5000.0, 0.0]]
             }
+        );
+        assert_eq!(
+            decode(
+                &raw(note_dim(53, 2, 400)),
+                enc(),
+                &lim().with_max_vertices(1)
+            )
+            .data,
+            ElementData::Unknown
         );
         // Other dimension types, a third point past the end, too few points, or an
         // attribute offset beyond the element stay Unknown.

@@ -50,15 +50,6 @@ pub enum LinkageData {
         /// Fill color (V7: byte at `+8`; V8: `u32` at `+8`).
         color: u32,
     },
-    /// V8 gradient fill (kind 8, mode 1); `color` at `+8` is not the drawn colour
-    /// (FORMAT_NOTES, "gradient fill").
-    GradientFill {
-        /// Value at `+8` (0 in every sample).
-        color: u32,
-        /// Keys (count `u16` at `+0x20`, 16 bytes each from `+0x28`): position (`f64`) and
-        /// the three colour bytes that follow it, as stored (their RGB order is unproven).
-        keys: Vec<(f64, [u8; 3])>,
-    },
     /// V7 association id.
     AssocId(u32),
     /// Database linkage (DMRS or external database).
@@ -87,6 +78,43 @@ pub struct Linkage {
     pub data: LinkageData,
     /// The complete linkage bytes.
     pub bytes: Vec<u8>,
+}
+
+/// V8 gradient data from a kind-8, mode-1 fill linkage.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GradientFill {
+    /// Stored colour field, distinct from the drawn gradient.
+    pub color: u32,
+    /// Position and three colour bytes for each complete key, in file order.
+    pub keys: Vec<(f64, [u8; 3])>,
+}
+
+impl Linkage {
+    /// Decodes gradient keys on demand from a raw V8 fill linkage.
+    pub fn gradient_fill(&self) -> Option<GradientFill> {
+        let b = &self.bytes;
+        if self.id != FILL_LINKAGE
+            || self.data != LinkageData::Raw
+            || le::u16_at(b, 4)? != 8
+            || le::u16_at(b, 6)? != 1
+        {
+            return None;
+        }
+        let count = usize::from(le::u16_at(b, 0x20)?);
+        let keys = b
+            .get(0x28..)?
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .take(count)
+            .filter_map(|key| Some((le::f64_at(key, 0)?, le::array::<3>(key, 8)?)))
+            .collect();
+        Some(GradientFill {
+            color: le::u32_at(b, 8)?,
+            keys,
+        })
+    }
 }
 
 /// Splits the attribute area `attr` (starting at element offset `base`) into linkages.
@@ -226,19 +254,6 @@ fn decode(id: u16, b: &[u8], v8: bool, enc: TextDecoder) -> LinkageData {
             (Some(8), Some(0)) => {
                 le::u32_at(b, 8).map_or(LinkageData::Raw, |color| LinkageData::Fill { color })
             }
-            (Some(8), Some(1)) if b.len() >= 0x28 => {
-                let count = usize::from(le::u16_at(b, 0x20).unwrap_or(0));
-                let keys = (0..count)
-                    .map_while(|i| {
-                        let o = 0x28 + 16 * i;
-                        Some((le::f64_at(b, o)?, le::array::<3>(b, o + 8)?))
-                    })
-                    .collect();
-                LinkageData::GradientFill {
-                    color: le::u32_at(b, 8).unwrap_or(0),
-                    keys,
-                }
-            }
             _ => LinkageData::Raw,
         },
         FILL_LINKAGE => le::u8_at(b, 8).map_or(LinkageData::Raw, |c| LinkageData::Fill {
@@ -345,22 +360,22 @@ mod tests {
         a[0x40..0x43].copy_from_slice(&[0x66, 0x66, 0xcc]);
         let l = parse(&a, 0, true, enc());
         assert_eq!(
-            l[0].data,
-            LinkageData::GradientFill {
+            l[0].gradient_fill(),
+            Some(GradientFill {
                 color: 0,
                 keys: vec![(0.0, [0x66, 0x66, 0xcc]), (1.0, [0x66, 0x66, 0xcc])],
-            }
+            })
         );
         // A linkage too short for its declared keys keeps the ones that fit.
         let mut s = a[..0x38].to_vec();
         s[0] = 0x1b;
         let l = parse(&s, 0, true, enc());
         assert_eq!(
-            l[0].data,
-            LinkageData::GradientFill {
+            l[0].gradient_fill(),
+            Some(GradientFill {
                 color: 0,
                 keys: vec![(0.0, [0x66, 0x66, 0xcc])],
-            }
+            })
         );
         let mut f = vec![0x07, 0x10, 0x41, 0x00, 9, 0, 1, 0];
         f.extend(0.01f64.to_le_bytes());

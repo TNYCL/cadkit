@@ -122,6 +122,19 @@ pub struct TextData {
     pub measured_length: Option<f64>,
 }
 
+impl TextData {
+    /// Exact encoding label of the stored text, including a recognized Unicode BOM.
+    pub fn encoding_name(&self) -> &'static str {
+        match self.encoding {
+            StringEncoding::Utf16 if self.raw_text.starts_with(&[0xfe, 0xff]) => "utf-16be",
+            StringEncoding::CodePage if crate::text::utf8_after_bom(&self.raw_text).is_some() => {
+                "utf-8"
+            }
+            encoding => encoding.as_str(),
+        }
+    }
+}
+
 /// Text node header data (type 7).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextNodeData {
@@ -301,7 +314,7 @@ pub enum ElementData {
         /// End point.
         end: UorPoint,
     },
-    /// Type 4.
+    /// Type 4 line string, or the leader path of a V8 type-33 note dimension.
     LineString {
         /// Vertices.
         points: Vec<UorPoint>,
@@ -437,11 +450,6 @@ pub enum ElementData {
         number: u32,
         /// Font name.
         name: String,
-    },
-    /// Type 33 note dimension (leader); the note text is a separate text node.
-    NoteDimension {
-        /// Points from the arrow end, in UOR (3 doubles even in 2D files).
-        points: Vec<UorPoint>,
     },
     /// Not decoded; see the raw bytes.
     Unknown,

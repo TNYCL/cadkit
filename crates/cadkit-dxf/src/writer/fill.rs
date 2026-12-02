@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use cadkit_core::{
-    Block, Color, Entity, EntityKind, GroupKind, HatchEdge, HatchLoop, Transform, Value as MValue,
-    Vec3, Vertex,
+    Block, Color, Entity, EntityKind, GroupKind, HatchEdge, HatchLoop, Point3, Transform,
+    Value as MValue, Vec3, Vertex,
 };
 
 use super::Writer;
@@ -21,6 +21,8 @@ use super::complex::fill_loop;
 use super::entities::Attr;
 use super::out::Out;
 use super::walk;
+
+const MAX_SHARED_FILL_WORK: u64 = 5_000_000;
 
 fn fill_color(e: &Entity) -> Option<Color> {
     if let Some(MValue::Int(rgb)) = e.props.get("dgn.fill_rgb") {
@@ -71,14 +73,21 @@ pub(crate) struct CellSymbology {
     layer: Option<String>,
 }
 
-struct Placement<'d> {
+#[derive(Clone, Copy)]
+pub(super) struct FillBlock<'d> {
     block: &'d Block,
+    has_hole: bool,
+    has_solid: bool,
+}
+
+struct Placement<'d> {
+    source: FillBlock<'d>,
     tf: Transform,
     cell: CellSymbology,
     uniform: bool,
 }
 
-fn placement<'d>(blocks: &HashMap<&str, &'d Block>, c: &Entity) -> Option<Placement<'d>> {
+fn placement<'d>(blocks: &HashMap<&str, FillBlock<'d>>, c: &Entity) -> Option<Placement<'d>> {
     let EntityKind::Insert {
         block,
         position,
@@ -96,10 +105,13 @@ fn placement<'d>(blocks: &HashMap<&str, &'d Block>, c: &Entity) -> Option<Placem
         return None;
     }
     let b = *blocks.get(block.as_str())?;
+    if !b.has_hole && !b.has_solid {
+        return None;
+    }
     let (sx, sy) = (scale.x.abs(), scale.y.abs());
     Some(Placement {
-        block: b,
-        tf: Transform::from_insert(*position, *scale, *rotation, *normal, b.base_point),
+        source: b,
+        tf: Transform::from_insert(*position, *scale, *rotation, *normal, b.block.base_point),
         cell: CellSymbology {
             color: c.color,
             layer: c.layer.clone(),
@@ -112,13 +124,15 @@ fn placement<'d>(blocks: &HashMap<&str, &'d Block>, c: &Entity) -> Option<Placem
 /// then fills the cell's solids and holes, its own and those of the placed shared cells, as
 /// one area. A non-uniform scale would turn arcs into ellipses that no fill boundary takes,
 /// so then each shared cell keeps its own fill.
-fn placed_holes<'d>(blocks: &HashMap<&str, &'d Block>, children: &[Entity]) -> Vec<Placement<'d>> {
+fn placed_holes<'d>(
+    blocks: &HashMap<&str, FillBlock<'d>>,
+    children: &[Entity],
+) -> Vec<Placement<'d>> {
     let placed: Vec<_> = children
         .iter()
         .filter_map(|c| placement(blocks, c))
         .collect();
-    if placed.iter().all(|p| p.uniform) && placed.iter().any(|p| p.block.entities.iter().any(hole))
-    {
+    if placed.iter().all(|p| p.uniform) && placed.iter().any(|p| p.source.has_hole) {
         placed
     } else {
         Vec::new()
@@ -126,12 +140,8 @@ fn placed_holes<'d>(blocks: &HashMap<&str, &'d Block>, children: &[Entity]) -> V
 }
 
 fn grouped(children: &[Entity], placed: &[Placement<'_>]) -> bool {
-    let all = || {
-        children
-            .iter()
-            .chain(placed.iter().flat_map(|p| &p.block.entities))
-    };
-    all().any(hole) && all().any(solid_fill)
+    (children.iter().any(hole) || placed.iter().any(|p| p.source.has_hole))
+        && (children.iter().any(solid_fill) || placed.iter().any(|p| p.source.has_solid))
 }
 
 /// MicroStation's export has no zero-length boundary edges; a loop that collapses below
@@ -158,8 +168,23 @@ fn without_repeats(vertices: &[Vertex]) -> Vec<Vertex> {
 /// Boundary edge and its plane normal, turned to `z >= 0`: loop orientation is free in a
 /// HATCH, and loops of a hole cell share the first one's OCS, whose bulges must not flip.
 fn boundary(e: &Entity) -> Option<(HatchEdge, Vec3)> {
-    let up = |n: Vec3| if n.z < 0.0 { n.scaled(-1.0) } else { n };
-    boundary_raw(e).map(|(edge, n)| (edge, up(n)))
+    let (mut edge, n) = boundary_raw(e)?;
+    let n = n.normalized()?;
+    // Give opposite windings the same plane orientation, including vertical planes.
+    let flip = n.z < 0.0 || (n.z == 0.0 && (n.y < 0.0 || (n.y == 0.0 && n.x < 0.0)));
+    let n = if flip { n.scaled(-1.0) } else { n };
+    if let HatchEdge::Polyline { vertices, .. } = &mut edge {
+        let first = vertices.first()?.position;
+        if vertices.iter().any(|v| !on_plane(first, n, v.position)) {
+            return None;
+        }
+        if flip {
+            for v in vertices {
+                v.bulge = -v.bulge;
+            }
+        }
+    }
+    Some((edge, n))
 }
 
 fn boundary_raw(e: &Entity) -> Option<(HatchEdge, Vec3)> {
@@ -170,7 +195,11 @@ fn boundary_raw(e: &Entity) -> Option<(HatchEdge, Vec3)> {
             let vertices = without_repeats(vertices);
             let points: Vec<_> = vertices.iter().map(|v| v.position).collect();
             // Shapes come with a +Z normal; a 3D shape's own plane keeps its elevation.
-            let n = cadkit_core::polygon::normal(&points).unwrap_or(*normal);
+            let n = if vertices.iter().any(|v| v.bulge != 0.0) {
+                *normal
+            } else {
+                cadkit_core::polygon::normal(&points).unwrap_or(*normal)
+            };
             let edge = HatchEdge::Polyline {
                 vertices,
                 closed: true,
@@ -179,19 +208,11 @@ fn boundary_raw(e: &Entity) -> Option<(HatchEdge, Vec3)> {
         }
         EntityKind::Group { children, .. } => {
             // `dgn.stored_components`: the DGN reader's count of the components MicroStation fills.
-            let stored = match e.props.get("dgn.stored_components") {
+            let kept = match e.props.get("dgn.stored_components") {
                 Some(MValue::Int(n)) => usize::try_from(*n).ok().and_then(|n| children.get(..n)),
                 _ => None,
-            }
-            .map(|kept| {
-                Entity::new(EntityKind::Group {
-                    group_kind: GroupKind::ComplexShape,
-                    name: None,
-                    origin: None,
-                    children: kept.to_vec(),
-                })
-            });
-            fill_loop(stored.as_ref().unwrap_or(e)).map(|c| {
+            };
+            fill_loop(kept.unwrap_or(children)).map(|c| {
                 // An arc-less loop's chained normal is a default +Z: take its points' plane.
                 let flat = c.vertices.iter().all(|v| v.bulge == 0.0);
                 let points: Vec<_> = c.vertices.iter().map(|v| v.position).collect();
@@ -241,7 +262,153 @@ fn boundary_raw(e: &Entity) -> Option<(HatchEdge, Vec3)> {
     }
 }
 
+fn on_plane(origin: Point3, normal: Vec3, point: Point3) -> bool {
+    let displacement = origin.vector_to(point);
+    let precision = 16.0 * f64::EPSILON * displacement.length();
+    displacement.dot(normal).abs() <= 1e-9 + precision
+}
+
+fn boundary_origin(edge: &HatchEdge) -> Option<Point3> {
+    match edge {
+        HatchEdge::Polyline { vertices, .. } => vertices.first().map(|v| v.position),
+        HatchEdge::Arc { center, .. } | HatchEdge::Ellipse { center, .. } => Some(*center),
+        _ => None,
+    }
+}
+
+struct FillMember<'a> {
+    entity: &'a Entity,
+    cell: Option<&'a CellSymbology>,
+    boundary: HatchLoop,
+}
+
+struct FillPlane<'a> {
+    origin: Point3,
+    normal: Vec3,
+    members: Vec<FillMember<'a>>,
+}
+
+impl FillPlane<'_> {
+    fn contains(&self, n: Vec3, edge: &HatchEdge, origin: Point3) -> bool {
+        if self.normal.cross(n).length() > 1e-12 || !on_plane(self.origin, self.normal, origin) {
+            return false;
+        }
+        match edge {
+            HatchEdge::Polyline { vertices, .. } => vertices
+                .iter()
+                .all(|v| on_plane(self.origin, self.normal, v.position)),
+            HatchEdge::Arc { radius, .. } => self.normal.cross(n).length() * radius.abs() <= 1e-9,
+            HatchEdge::Ellipse {
+                major_axis, ratio, ..
+            } => self.normal.cross(n).length() * major_axis.length() * ratio.abs().max(1.0) <= 1e-9,
+            _ => false,
+        }
+    }
+}
+
+// Quantized plane coordinates index candidates. Membership is checked again
+// against the actual boundary before combining loops into a single DXF HATCH.
+fn plane_key(n: Vec3, origin: Point3) -> [u64; 4] {
+    let quantize = |v: f64, step: f64| {
+        let q = (v / step).round();
+        if q == 0.0 { 0 } else { q.to_bits() }
+    };
+    [
+        quantize(n.x, 1e-12),
+        quantize(n.y, 1e-12),
+        quantize(n.z, 1e-12),
+        quantize(Point3::default().vector_to(origin).dot(n), 1e-9),
+    ]
+}
+
+// All block children are visited. A complex shape may contribute one path per
+// child and a circular arc may contribute three vertices.
+fn fill_work(list: &[Entity], depth: u32) -> u64 {
+    list.iter().fold(1_u64, |sum, e| {
+        if depth == 0 && !hole(e) && !solid_fill(e) {
+            return sum.saturating_add(1);
+        }
+        let cost = match &e.kind {
+            EntityKind::Polyline { vertices, .. } => vertices.len() as u64 + 1,
+            EntityKind::Group { children, .. } if depth < 64 => fill_work(children, depth + 1),
+            _ => 4,
+        };
+        sum.saturating_add(cost)
+            .saturating_add(e.layer.as_ref().map_or(0, |name| name.len() as u64))
+    })
+}
+
+/// Projects only boundary geometry and its display attributes. A placed fill
+/// must not duplicate a block's raw DGN records, tags or unrelated metadata.
+fn projected_fill(e: &Entity, tf: &Transform) -> Option<Entity> {
+    let (edge, normal) = boundary(e)?;
+    let (kind, ty) = match edge {
+        HatchEdge::Polyline { vertices, closed } => (
+            EntityKind::Polyline {
+                vertices,
+                closed,
+                normal,
+            },
+            6,
+        ),
+        HatchEdge::Arc { center, radius, .. } => (
+            EntityKind::Circle {
+                center,
+                radius,
+                normal,
+            },
+            15,
+        ),
+        HatchEdge::Ellipse {
+            center,
+            major_axis,
+            ratio,
+            start_param,
+            end_param,
+            ..
+        } => (
+            EntityKind::Ellipse {
+                center,
+                major_axis,
+                ratio,
+                start_param,
+                end_param,
+                normal,
+            },
+            15,
+        ),
+        _ => return None,
+    };
+    let mut moved = Entity::new(kind).transformed(tf);
+    moved.layer.clone_from(&e.layer);
+    moved.lineweight = e.lineweight;
+    moved.visible = e.visible;
+    moved.props.insert("dgn.type".into(), MValue::Int(ty));
+    for key in ["dgn.fill_rgb", "dgn.fill_color"] {
+        if let Some(MValue::Int(n)) = e.props.get(key) {
+            moved.props.insert(key.into(), MValue::Int(*n));
+        }
+    }
+    if hole(e) {
+        moved.props.insert("dgn.hole".into(), MValue::Bool(true));
+    }
+    Some(moved)
+}
+
 impl Writer<'_> {
+    fn project_members(&mut self, b: &Block, tf: &Transform) -> Vec<Entity> {
+        b.entities
+            .iter()
+            .filter(|e| hole(e) || solid_fill(e))
+            .filter_map(|e| {
+                projected_fill(e, tf).or_else(|| {
+                    self.fill_skipped();
+                    None
+                })
+            })
+            .collect()
+    }
+
     fn fill_skipped(&mut self) {
         self.warn(
             "dxf.write.fill_skipped",
@@ -317,28 +484,53 @@ impl Writer<'_> {
         group: Option<&str>,
         depth: u32,
     ) {
-        let Some(p) = placement(&self.block_index, insert) else {
-            self.warn(
-                "dxf.write.fill_skipped",
-                "fills of a DGN shared cell placed as an insert array, no HATCH written".into(),
-            );
+        let EntityKind::Insert {
+            block,
+            position,
+            scale,
+            rotation,
+            normal,
+            rows,
+            columns,
+            row_spacing,
+            column_spacing,
+            ..
+        } = &insert.kind
+        else {
             return;
         };
-        let moved: Vec<Entity> = p
-            .block
-            .entities
-            .iter()
-            .filter(|c| hole(c) || solid_fill(c))
-            .map(|c| c.transformed(&p.tf))
-            .collect();
-        let outer = self.byblock_fill.replace(p.cell);
-        if self
-            .hole_cell_fill(out, &moved, a.owner, a.paper, group, depth, false)
-            .is_none()
-        {
-            for m in &moved {
-                let ma = self.attr(m, a.owner, a.paper);
-                self.element_fill(out, m, &ma, group, depth);
+        let Some(&source) = self.block_index.get(block.as_str()) else {
+            return;
+        };
+        let outer = self.byblock_fill.replace(CellSymbology {
+            color: insert.color,
+            layer: insert.layer.clone(),
+        });
+        for row in 0..(*rows).max(1) {
+            for column in 0..(*columns).max(1) {
+                let offset = Vec3::new(
+                    f64::from(column) * column_spacing,
+                    f64::from(row) * row_spacing,
+                    0.0,
+                );
+                let tf = Transform::from_insert_offset(
+                    *position,
+                    *scale,
+                    *rotation,
+                    *normal,
+                    source.block.base_point,
+                    offset,
+                );
+                let moved = self.project_members(source.block, &tf);
+                if self
+                    .hole_cell_fill(out, &moved, a.owner, a.paper, group, depth, false)
+                    .is_none()
+                {
+                    for m in &moved {
+                        let ma = self.attr(m, a.owner, a.paper);
+                        self.element_fill(out, m, &ma, group, depth);
+                    }
+                }
             }
         }
         self.byblock_fill = outer;
@@ -347,18 +539,28 @@ impl Writer<'_> {
     /// Finds, before any block is written, the shared cells whose fills a placing cell
     /// merges (see [`placed_holes`]). A block whose own fills are merged elsewhere merges
     /// none of the shared cells it places, so theirs stay their own.
-    pub(super) fn plan_cell_fills(&mut self) {
+    pub(super) fn plan_cell_fills(&mut self) -> cadkit_core::Result<()> {
+        if self.r12 {
+            return Ok(());
+        }
         let doc = self.doc;
         let mut blocks = HashMap::new();
         for b in doc.blocks.iter().filter(|b| !b.is_xref) {
-            blocks.entry(b.name.as_str()).or_insert(b);
+            blocks.entry(b.name.as_str()).or_insert_with(|| FillBlock {
+                block: b,
+                has_hole: b.entities.iter().any(hole),
+                has_solid: b.entities.iter().any(solid_fill),
+            });
+        }
+        if !blocks.values().any(|b| b.has_hole) {
+            return Ok(());
         }
         let merge = |list: &[Entity]| {
             let placed = placed_holes(&blocks, list);
             (!placed.is_empty() && grouped(list, &placed)).then(|| {
                 placed
                     .iter()
-                    .map(|p| p.block.name.clone())
+                    .map(|p| p.source.block.name.clone())
                     .collect::<Vec<_>>()
             })
         };
@@ -399,9 +601,56 @@ impl Writer<'_> {
                 absorbed.extend(names);
             }
         }
+        // Charge every placement of an absorbed block before any expanded geometry
+        // is cloned or emitted, including each member of an INSERT array.
+        let costs: HashMap<_, _> = blocks
+            .iter()
+            .filter(|(name, _)| absorbed.contains(**name))
+            .map(|(&name, source)| {
+                let entities = &source.block.entities;
+                let members = entities.iter().filter(|e| hole(e) || solid_fill(e)).count() as u64;
+                (name, (fill_work(entities, 0), members))
+            })
+            .collect();
+        let mut work = 0u64;
+        for list in doc
+            .models
+            .iter()
+            .map(|m| &m.entities)
+            .chain(doc.blocks.iter().map(|b| &b.entities))
+        {
+            walk(
+                list,
+                &mut |e| {
+                    if let EntityKind::Insert {
+                        block,
+                        rows,
+                        columns,
+                        ..
+                    } = &e.kind
+                        && e.visible
+                        && let Some((cost, members)) = costs.get(block.as_str())
+                    {
+                        let copies = u64::from((*rows).max(1)) * u64::from((*columns).max(1));
+                        // By-cell colours can put every fill on this placement's layer.
+                        let layer_cost = e.layer.as_ref().map_or(0, |name| name.len() as u64);
+                        let per_copy = cost.saturating_add(layer_cost.saturating_mul(*members));
+                        work = work.saturating_add(per_copy.saturating_mul(copies));
+                    }
+                },
+                0,
+            );
+        }
+        if work > MAX_SHARED_FILL_WORK {
+            return Err(cadkit_core::Error::limit(
+                cadkit_core::LimitKind::Work,
+                "DGN shared-cell fill expansion".into(),
+            ));
+        }
         self.block_index = blocks;
         self.absorbed_fills = absorbed;
         self.merging_blocks = merging;
+        Ok(())
     }
 
     /// Whether a cell child writes no fill of its own: its fills went into the cell's HATCH
@@ -460,60 +709,106 @@ impl Writer<'_> {
         if self.r12 {
             return Some(took_placed);
         }
-        let moved: Vec<(Entity, &CellSymbology)> = placed
-            .iter()
-            .flat_map(|p| {
-                p.block
-                    .entities
-                    .iter()
-                    .filter(|c| hole(c) || solid_fill(c))
-                    .map(|c| (c.transformed(&p.tf), &p.cell))
-            })
-            .collect();
-        let mut solid: Option<(&Entity, Option<&CellSymbology>)> = None;
-        let mut normal = None;
-        let mut loops = Vec::new();
+        let mut moved = Vec::new();
+        for p in &placed {
+            moved.extend(
+                self.project_members(p.source.block, &p.tf)
+                    .into_iter()
+                    .map(|e| (e, &p.cell)),
+            );
+        }
+        let mut planes: Vec<FillPlane<'_>> = Vec::new();
+        let mut indices: HashMap<[u64; 4], usize> = HashMap::new();
         let members = children
             .iter()
             .map(|c| (c, None))
             .chain(moved.iter().map(|(c, cell)| (c, Some(*cell))));
-        for (c, cell) in members {
-            let is_hole = hole(c);
-            if !is_hole && !solid_fill(c) {
-                continue;
-            }
+        for (c, cell) in members.filter(|(e, _)| hole(e) || solid_fill(e)) {
             let Some((edge, n)) = boundary(c) else {
                 self.fill_skipped();
                 continue;
             };
-            if !is_hole {
-                solid.get_or_insert((c, cell));
-            }
-            normal.get_or_insert(n);
-            loops.push(HatchLoop {
-                edges: vec![edge],
-                external: !is_hole,
+            let Some(origin) = boundary_origin(&edge) else {
+                continue;
+            };
+            let key = plane_key(n, origin);
+            let existing = indices
+                .get(&key)
+                .copied()
+                .filter(|&i| planes.get(i).is_some_and(|p| p.contains(n, &edge, origin)));
+            let index = existing.unwrap_or_else(|| {
+                let i = planes.len();
+                indices.insert(key, i);
+                planes.push(FillPlane {
+                    origin,
+                    normal: n,
+                    members: Vec::new(),
+                });
+                i
             });
+            if let Some(plane) = planes.get_mut(index) {
+                plane.members.push(FillMember {
+                    entity: c,
+                    cell,
+                    boundary: HatchLoop {
+                        edges: vec![edge],
+                        external: !hole(c),
+                    },
+                });
+            }
         }
-        let (Some((solid, cell)), Some(normal)) = (solid, normal) else {
-            return Some(took_placed);
-        };
-        let Some(color) = fill_color(solid) else {
-            return Some(took_placed);
-        };
-        let base = self.attr(solid, owner, paper);
-        let sa = self.fill_attr(&base, color, cell.cloned());
-        if moved.is_empty() {
-            self.hatch(
-                out, solid, &sa, &loops, true, None, 1.0, 0.0, normal, group, depth,
-            );
-        } else {
-            let mut late = self.out();
-            self.hatch(
-                &mut late, solid, &sa, &loops, true, None, 1.0, 0.0, normal, group, depth,
-            );
-            self.late_fills.push_str(&late.buf);
+        let mut late = self.out();
+        let target = if moved.is_empty() { out } else { &mut late };
+        for plane in planes {
+            let solid = plane
+                .members
+                .iter()
+                .find(|m| m.boundary.external)
+                .map(|m| (m.entity, m.cell));
+            let has_hole = plane.members.iter().any(|m| !m.boundary.external);
+            if let Some((e, cell)) = solid.filter(|_| has_hole) {
+                let loops: Vec<_> = plane.members.into_iter().map(|m| m.boundary).collect();
+                let base = self.attr(e, owner, paper);
+                let a = self.fill_attr(&base, fill_color(e)?, cell.cloned());
+                self.hatch(
+                    target,
+                    e,
+                    &a,
+                    &loops,
+                    true,
+                    None,
+                    1.0,
+                    0.0,
+                    plane.normal,
+                    group,
+                    depth,
+                );
+            } else {
+                for member in plane.members {
+                    let Some(color) = fill_color(member.entity) else {
+                        continue;
+                    };
+                    let base = self.attr(member.entity, owner, paper);
+                    let a = self.fill_attr(&base, color, member.cell.cloned());
+                    let mut boundary = member.boundary;
+                    boundary.external = true;
+                    self.hatch(
+                        target,
+                        member.entity,
+                        &a,
+                        &[boundary],
+                        true,
+                        None,
+                        1.0,
+                        0.0,
+                        plane.normal,
+                        group,
+                        depth,
+                    );
+                }
+            }
         }
+        self.late_fills.push_str(&late.buf);
         Some(took_placed)
     }
 }

@@ -160,7 +160,7 @@ linetypes, text styles and dimension styles that are referenced but undefined ar
 * **Groups** are flattened (children are written in place); the group name goes to XDATA
   `CADKIT_GROUP` (`1000 name`) on each child. `Group.origin` is dropped. A `ComplexChain` / `ComplexShape`
   group whose children (lines, polylines, circular arcs and ellipses, nested complex groups) meet end to end
-  within 1e-3 of the group's size is written as one polyline (LWPOLYLINE; POLYLINE on R12 or when not flat;
+  within floating-point round-off at the two endpoints is written as one polyline (LWPOLYLINE; POLYLINE on R12 or when not flat;
   closed for a shape, arcs as bulges, direction
   inferred from the meeting endpoints) with the group's own layer and symbology; a gap, a spline, a
   non-circular ellipse, another child kind or bulged parts off one plane keep the flattened output.
@@ -172,8 +172,10 @@ linetypes, text styles and dimension styles that are referenced but undefined ar
   polyline, the circle/ellipse edge, or the complex shape's chained loop where gaps of any size are bridged by
   straight segments as MicroStation fills them (`dxf.write.fill_skipped` when no planar loop can be built). A
   group, or a block definition's top level, whose children include `dgn.hole` shapes and a filled closed solid
-  gets one HATCH instead: the filled solids as outer loops, the holes as inner loops, in the first solid's fill
-  color. Without a filled solid the holes are ordinary elements (filled when they carry a fill, as MicroStation
+  groups boundaries by plane. On each plane with solids and holes it writes one HATCH in the first solid's
+  fill color. INSERT arrays receive the fill at every rotated, unscaled row/column offset. Before expanding
+  shared fills, all placements are charged against a document-wide budget of five million work units
+  (block visits, boundary vertices and layer-name bytes). An excess returns `LimitExceeded(Work)`. Without a filled solid the holes are ordinary elements (filled when they carry a fill, as MicroStation
   draws them). Fill on open elements (lines) and gradient fills (`dgn.fill_gradient`) are ignored.
 * **Unknown** entities are skipped with a `dxf.write.skipped` warning, except `dxf.ATTDEF` which is rebuilt from
   its props. INSERTs of undefined blocks, VIEWPORTs outside paper space, empty polylines and unusable

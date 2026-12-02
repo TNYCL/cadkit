@@ -478,7 +478,7 @@ stream end (found by scanning, as ezdgn does).
 | `0x50`, `0x58` | f64 | master unit numerator / denominator (units per meter; m = 1/1) | m in all samples |
 | `0x60`, `0x68` | f64 | sub unit numerator / denominator (mm = 1000/1) | test_dgnv8 (mm), Safe (m = 1/1) |
 | `0x90` | 6 × i64 | model extents (UOR) | |
-| `0x70` | 3 × f64 | global origin (UOR) | MicroStation `ModelReference.GlobalOrigin` and its DXF export: (−5e8, −1e9, 0) in 7 private files with UOR/master 1000 (coordinates shift by (500000, 1000000) m), 0 in the other samples. Earlier versions read `0xC8`, which is 0 in every sample (meaning unknown) |
+| `0x70` | 3 × f64 | global origin (UOR) | Nonzero in seven private samples. Checked against the application-reported origin and DXF extents. Earlier versions read `0xC8`, whose meaning is unknown. |
 | `0xE0` | f64 | UOR per master unit (10000 / 10) | oracle coordinates |
 | `0xE8`… | f64 | further unit data (1, 1, 1e7, …; not decoded) | |
 
@@ -638,9 +638,9 @@ components), which the DXF writer uses for the fill boundary only.
   (font = family name, plus `dxf.xdata.ACAD = [[1000, family], [1071, 0]]` as AutoCAD
   styles carry; 1071 = regular since DGN bold/italic belong to the text, not the font, and
   MicroStation's export also writes it). RSC fonts have no file
-  name in the DGN: `ReadOptions::rsc_font_names` maps a number to a name, the style then
-  takes that name and font `<name>.shx` (MicroStation's DXF export, oracle B6/B7), for V7
-  and V8; unmapped numbers keep the font table name or `DGN_FONT_n` without a font file.
+  name in the DGN: `ReadOptions::rsc_font_names` selects style `<name>` and font file `<name>.shx` for V7 and V8.
+  The reader records the supplied alias on the text or displayed tag. When that style is
+  written back to DGN, it resolves through the original font number known to the seed.
   Text node fonts need no style: the node's child texts carry the same font. Checks:
   smalltest's center-center anchor equals the range center within 1e-6; the oracle texts
   (all left-top) keep their CSV point in `dgn.origin` with the anchor one height above it
@@ -1224,7 +1224,7 @@ written as given at `0x2C`. 0–7 are the standard styles; other numbers (custom
 `0x7FFFFFFF`) are not checked against the seed, whose line style table has not been
 located (open question 13); the reader reports values from `0x7FFFFF00` up without a
 linetype. Existing seed level settings are retained;
-writing arbitrary neutral level flags, custom fonts/linetypes, CAD props and
+changing existing seed level flags, custom fonts/linetypes, CAD props and
 layout/application semantics is not implemented. This is new geometry export,
 not general lossless Document-to-DGN roundtripping.
 

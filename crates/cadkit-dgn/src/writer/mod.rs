@@ -515,7 +515,7 @@ pub fn write_v8_with_seed_report(
     for layer in &doc.layers {
         state
             .tables
-            .level(Some(&layer.name), options.timestamp_ms)?;
+            .level(Some(&layer.name), Some(layer), options.timestamp_ms)?;
     }
     for entity in &source.entities {
         state.entity(entity, 0, false)?;
@@ -926,7 +926,7 @@ impl State<'_> {
         self.work += 1;
         let level = self
             .tables
-            .level(e.layer.as_deref(), self.options.timestamp_ms)?;
+            .level(e.layer.as_deref(), None, self.options.timestamp_ms)?;
         if matches!(e.kind, EntityKind::Image { .. }) {
             if e.id.is_none() {
                 return self.new_raster(e, level, component);
@@ -1224,7 +1224,7 @@ impl State<'_> {
                 {
                     return Err(Error::invalid(0, "invalid text dimensions or normal"));
                 }
-                let font = self.tables.font(e, style.as_deref())?;
+                let font = self.tables.font(&e.props, style.as_deref())?;
                 let (justification, fx, fy) = text::justification(e, *halign, *valign)?;
                 let (length, estimated) = text::length(
                     e,
@@ -1682,7 +1682,9 @@ impl State<'_> {
             };
             // A tag element sits on its own level when the attribute names one.
             let level = match a.layer.as_deref() {
-                Some(name) => self.tables.level(Some(name), self.options.timestamp_ms)?,
+                Some(name) => self
+                    .tables
+                    .level(Some(name), None, self.options.timestamp_ms)?,
                 None => level,
             };
             let symbology = attribute_symbology(e, a);
@@ -1786,7 +1788,7 @@ impl State<'_> {
         u32_at(
             b,
             0x12c,
-            self.tables.tag_font(&a.props, display.style.as_deref())?,
+            self.tables.font(&a.props, display.style.as_deref())?,
         )?;
         let (code, fx, fy) = text::justification_code(&a.props, display.halign, display.valign)?;
         u32_at(b, 0x130, u32::from(code))?;

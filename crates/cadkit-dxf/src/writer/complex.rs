@@ -7,7 +7,7 @@
 use std::f64::consts::{PI, TAU};
 
 use cadkit_core::geom_ops::{arbitrary_axes, ccw_sweep};
-use cadkit_core::{BBox, Entity, EntityKind, GroupKind, Point3, Vec3, Vertex};
+use cadkit_core::{Entity, EntityKind, GroupKind, Point3, Vec3, Vertex};
 
 use super::entities::same_z;
 use crate::ocs::Ocs;
@@ -27,16 +27,6 @@ struct Piece {
 }
 
 pub(crate) fn chain_complex(e: &Entity) -> Option<ChainedLoop> {
-    chain(e, false)
-}
-
-/// MicroStation fills a complex shape whose parts do not meet with straight segments
-/// across the gaps, so its fill boundary joins parts at any distance.
-pub(crate) fn fill_loop(e: &Entity) -> Option<ChainedLoop> {
-    chain(e, true)
-}
-
-fn chain(e: &Entity, join_gaps: bool) -> Option<ChainedLoop> {
     let EntityKind::Group {
         group_kind,
         children,
@@ -50,6 +40,16 @@ fn chain(e: &Entity, join_gaps: bool) -> Option<ChainedLoop> {
         GroupKind::ComplexChain => false,
         _ => return None,
     };
+    chain(children, closed, false)
+}
+
+/// MicroStation fills a complex shape whose parts do not meet with straight segments
+/// across the gaps, so its fill boundary joins parts at any distance.
+pub(crate) fn fill_loop(children: &[Entity]) -> Option<ChainedLoop> {
+    chain(children, true, true)
+}
+
+fn chain(children: &[Entity], closed: bool, join_gaps: bool) -> Option<ChainedLoop> {
     let mut pieces = Vec::new();
     collect(children, &mut pieces, 0)?;
     let points = || {
@@ -60,15 +60,10 @@ fn chain(e: &Entity, join_gaps: bool) -> Option<ChainedLoop> {
     if !points().all(|p| p.is_finite()) {
         return None;
     }
-    let size = BBox::from_points(points())?.size().length();
-    // Parts sit on DGN's UOR grid, so joints miss by 1-2 UOR; MicroStation draws one element.
-    let tol = (size * 1e-3).max(1e-9);
-    let zero = size * 1e-9;
+    // Only round-off at the two endpoints can close a joint. A long unrelated
+    // segment must never enlarge the tolerance of a cadastral boundary.
     pieces.retain(|p| match p.verts.first() {
-        Some(f) => p
-            .verts
-            .iter()
-            .any(|v| v.position.distance_to(f.position) > zero),
+        Some(f) => p.verts.iter().any(|v| v.position != f.position),
         None => false,
     });
 
@@ -89,8 +84,13 @@ fn chain(e: &Entity, join_gaps: bool) -> Option<ChainedLoop> {
             end.distance_to(first.position),
             end.distance_to(last.position),
         );
-        let gap = to_first.min(to_last);
-        if gap > tol && !join_gaps {
+        let nearest = if to_first <= to_last {
+            first.position
+        } else {
+            last.position
+        };
+        let meets = coincident(end, nearest);
+        if !meets && !join_gaps {
             return None;
         }
         let verts = if to_first <= to_last {
@@ -98,18 +98,18 @@ fn chain(e: &Entity, join_gaps: bool) -> Option<ChainedLoop> {
         } else {
             reversed(&piece.verts)
         };
-        if gap > tol {
+        if !meets {
             path.extend(verts);
         } else {
             append(&mut path, verts);
         }
     }
     if closed {
-        let gap = path.first()?.position.distance_to(path.last()?.position);
-        if gap > tol && !join_gaps {
+        let meets = coincident(path.first()?.position, path.last()?.position);
+        if !meets && !join_gaps {
             return None;
         }
-        if gap <= zero {
+        if meets {
             path.pop();
         }
     }
@@ -236,6 +236,11 @@ fn plane(pieces: &mut [Piece]) -> Option<Vec3> {
     }
     // polyline() writes a bulge-less 3D polyline unless every OCS z matches.
     same_z(&local).then_some(n)
+}
+
+fn coincident(a: Point3, b: Point3) -> bool {
+    let same = |x: f64, y: f64| (x - y).abs() <= 8.0 * f64::EPSILON * x.abs().max(y.abs()).max(1.0);
+    same(a.x, b.x) && same(a.y, b.y) && same(a.z, b.z)
 }
 
 fn near_end(verts: &[Vertex], p: Point3) -> f64 {
