@@ -4,10 +4,11 @@
 //! so points are converted back with the entity's normal (`Ocs::to_local`).
 
 use cadkit_core::{
-    Attachment, Color, DimensionType, Entity, EntityKind, HAlign, HatchEdge, Lineweight, Point3,
-    Props, VAlign, Value as MValue, Vec3, Vertex,
+    Attachment, Color, DimensionType, Entity, EntityKind, GroupKind, HAlign, HatchEdge, Lineweight,
+    Point3, Props, VAlign, Value as MValue, Vec3, Vertex,
 };
 
+use super::complex::chain_complex;
 use super::curves::{MAX_DEGREE, clamped_knots, ellipse_points, spline_points};
 use super::out::Out;
 use super::{Writer, clean_name};
@@ -251,7 +252,7 @@ fn ext(out: &mut Out, ocs: &Ocs) {
     }
 }
 
-fn same_z(points: &[Point3]) -> bool {
+pub(super) fn same_z(points: &[Point3]) -> bool {
     match points.first() {
         Some(f) => points.iter().all(|p| (p.z - f.z).abs() < 1e-9),
         None => true,
@@ -388,9 +389,10 @@ impl Writer<'_> {
         for e in list {
             self.write_entity(out, e, owner, paper, None, 0);
         }
+        out.buf.push_str(&std::mem::take(&mut self.late_fills));
     }
 
-    fn attr(&mut self, e: &Entity, owner: u64, paper: bool) -> Attr {
+    pub(super) fn attr(&mut self, e: &Entity, owner: u64, paper: bool) -> Attr {
         let layer = self.layers.add(e.layer.as_deref().unwrap_or("0"));
         let linetype = e.linetype.as_deref().and_then(|l| self.linetype_name(l));
         Attr {
@@ -451,7 +453,7 @@ impl Writer<'_> {
         }
     }
 
-    fn xdata(&mut self, out: &mut Out, props: &Props, group: Option<&str>) {
+    pub(super) fn xdata(&mut self, out: &mut Out, props: &Props, group: Option<&str>) {
         let mut wrote_group = false;
         for (key, value) in props {
             let Some(app) = key.strip_prefix("dxf.xdata.") else {
@@ -503,6 +505,9 @@ impl Writer<'_> {
         depth: u32,
     ) {
         let a = self.attr(e, owner, paper);
+        if !std::mem::take(&mut self.no_fill) {
+            self.element_fill(out, e, &a, group, depth);
+        }
         match &e.kind {
             EntityKind::Point { position } => {
                 self.head(out, "POINT", &a, "AcDbPoint");
@@ -984,13 +989,29 @@ impl Writer<'_> {
                 }
             }
             EntityKind::Mesh { vertices, faces } => self.mesh(out, &a, vertices, faces),
-            EntityKind::Group { children, name, .. } => {
+            EntityKind::Group {
+                children,
+                name,
+                group_kind,
+                ..
+            } => {
                 if depth >= 64 {
                     self.skip("GROUP", "nesting too deep");
                     return;
                 }
                 let label = name.as_deref().or(group);
+                if let Some(chain) = chain_complex(e) {
+                    self.polyline(out, e, &a, &chain.vertices, chain.closed, chain.normal);
+                    self.xdata(out, &e.props, label);
+                    return;
+                }
+                let merged = self.hole_cell_fill(out, children, owner, paper, label, depth, true);
+                let complex = matches!(
+                    group_kind,
+                    GroupKind::ComplexChain | GroupKind::ComplexShape
+                );
                 for c in children {
+                    self.no_fill = complex || self.merged_child(merged, false, c);
                     self.write_entity(out, c, owner, paper, label, depth + 1);
                 }
                 return;
@@ -1800,7 +1821,7 @@ impl Writer<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hatch(
+    pub(super) fn hatch(
         &mut self,
         out: &mut Out,
         e: &Entity,

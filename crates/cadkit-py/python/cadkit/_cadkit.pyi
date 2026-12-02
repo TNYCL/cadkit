@@ -61,6 +61,8 @@ def read(
     max_decompressed_bytes: Optional[int] = None,
     max_objects: Optional[int] = None,
     max_depth: Optional[int] = None,
+    rsc_font_names: Optional[Dict[int, str]] = None,
+    line_code_scale: Optional[float] = None,
 ) -> Document: ...
 def inspect(
     source: Union[str, "os.PathLike[str]", bytes, bytearray, memoryview],

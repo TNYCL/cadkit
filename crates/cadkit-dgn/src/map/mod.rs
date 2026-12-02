@@ -237,6 +237,10 @@ pub(crate) struct Mapper {
     /// Font number -> name.
     pub(crate) fonts: HashMap<u32, String>,
     pub(crate) used_fonts: BTreeSet<u32>,
+    /// [`cadkit_core::ReadOptions::rsc_font_names`].
+    pub(crate) rsc_font_names: BTreeMap<u32, String>,
+    /// Validated [`cadkit_core::ReadOptions::line_code_scale`].
+    pub(crate) line_code_scale: Option<f64>,
     /// V8: tag set definition element id -> set; V7: set number -> set.
     pub(crate) tag_sets: HashMap<u64, TagSetData>,
     /// Target element id -> (tag item index, attribute) waiting to be attached.
@@ -247,6 +251,9 @@ pub(crate) struct Mapper {
     pub(crate) xattributes: HashMap<u64, Vec<u32>>,
     /// Raster frame id -> image path.
     pub(crate) raster_paths: HashMap<u64, (Option<String>, Option<String>)>,
+    /// V7 complex shape offset -> its components that start within its wrapped (stored)
+    /// description length, when fewer than all.
+    pub(crate) stored_components: HashMap<u64, usize>,
     /// V8 file: property bit `0x0080` hides a graphic element (see [`Mapper::base`]).
     pub(crate) v8: bool,
     /// Aggregated warnings: code -> (count, first message).
@@ -265,15 +272,35 @@ impl Mapper {
             used_styles: BTreeSet::new(),
             fonts: HashMap::new(),
             used_fonts: BTreeSet::new(),
+            rsc_font_names: BTreeMap::new(),
+            line_code_scale: None,
             tag_sets: HashMap::new(),
             pending_tags: HashMap::new(),
             attached: HashSet::new(),
             xattributes: HashMap::new(),
             raster_paths: HashMap::new(),
+            stored_components: HashMap::new(),
             v8: false,
             counts: BTreeMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    /// Takes the DGN-specific reader options.
+    pub(crate) fn apply_options(&mut self, options: &cadkit_core::ReadOptions) {
+        self.rsc_font_names = options.rsc_font_names.clone();
+        self.line_code_scale = match options.line_code_scale {
+            Some(u) if !(u.is_finite() && u > 0.0) => {
+                self.warn(
+                    "dgn.line_code_scale_invalid",
+                    format!("line_code_scale {u} is not a finite positive length; ignored"),
+                    None,
+                    None,
+                );
+                None
+            }
+            u => u,
+        };
     }
 
     /// Records a warning that may repeat many times; reported once with a count.
@@ -349,7 +376,8 @@ impl Mapper {
         }
     }
 
-    /// Text styles for every font referenced by text.
+    /// Text styles for every font referenced by text. MicroStation font numbers: RSC
+    /// `< 256`, SHX `512..1024`, TrueType `>= 1024`.
     pub(crate) fn text_styles(&self) -> Vec<TextStyle> {
         self.used_fonts
             .iter()
@@ -357,22 +385,49 @@ impl Mapper {
                 let name = self.font_style_name(*f);
                 let mut props = Props::new();
                 props.insert("dgn.font_number".into(), Value::Int(i64::from(*f)));
+                let font = match (*f, self.rsc_font_names.get(f)) {
+                    (0..256, Some(rsc)) => Some(shx_file(rsc)),
+                    (512..1024, _) => self.fonts.get(f).map(|n| shx_file(n)),
+                    _ => self.fonts.get(f).cloned(),
+                };
+                if *f >= 1024
+                    && let Some(family) = &font
                 {
-                    let mut style = TextStyle::new(name)
-                        .with_width_factor(1.0)
-                        .with_props(props);
-                    style.font = self.fonts.get(f).cloned();
-                    style
+                    // ACAD 1000 = TrueType family, 1071 = style flags: regular, since DGN
+                    // bold/italic belong to the text, not the font (MicroStation writes 0 too).
+                    props.insert(
+                        "dxf.xdata.ACAD".into(),
+                        Value::List(vec![
+                            Value::List(vec![Value::Int(1000), Value::Text(family.clone())]),
+                            Value::List(vec![Value::Int(1071), Value::Int(0)]),
+                        ]),
+                    );
                 }
+                let mut style = TextStyle::new(name)
+                    .with_width_factor(1.0)
+                    .with_props(props);
+                style.font = font;
+                style
             })
             .collect()
     }
 
     fn font_style_name(&self, f: u32) -> String {
-        self.fonts
-            .get(&f)
+        (f < 256)
+            .then(|| self.rsc_font_names.get(&f))
+            .flatten()
+            .or_else(|| self.fonts.get(&f))
             .cloned()
             .unwrap_or_else(|| format!("DGN_FONT_{f}"))
+    }
+
+    fn record_font(&self, props: &mut Props, number: u32) {
+        props.insert("dgn.font_number".into(), Value::Int(i64::from(number)));
+        if number < 256
+            && let Some(alias) = self.rsc_font_names.get(&number)
+        {
+            props.insert("dgn.rsc_font_alias".into(), Value::Text(alias.clone()));
+        }
     }
 
     /// Tag set definitions as `props["dgn.tag_sets"]` (the model has no table for them).
@@ -422,6 +477,8 @@ impl Mapper {
     /// the drawing units are), so their nominal paper pattern is converted into drawing
     /// units here; without a known unit the pattern stays empty and the name and
     /// `dgn.style` alone identify the style.
+    /// With a line-code scale the built-in styles take MicroStation's patterns in line-code
+    /// units instead of cadkit's paper millimeters.
     pub(crate) fn linetypes(&self, meters_per_unit: Option<f64>) -> Vec<Linetype> {
         let units_per_mm = meters_per_unit
             .map(|m| 0.001 / m)
@@ -431,7 +488,11 @@ impl Mapper {
             .map(|s| {
                 let mut props = Props::new();
                 props.insert("dgn.style".into(), Value::Int(i64::from(*s)));
-                Linetype::new(style_name(*s), style_pattern(*s, units_per_mm)).with_props(props)
+                let pattern = match self.line_code_scale {
+                    Some(u) => scaled(style_pattern_code(*s), Some(u)),
+                    None => scaled(style_pattern_mm(*s), units_per_mm),
+                };
+                Linetype::new(style_name(*s), pattern).with_props(props)
             })
             .collect()
     }
@@ -472,7 +533,7 @@ impl Mapper {
                     Value::Int(i64::from(h.type_flags & 0x00c0)),
                 );
             }
-            if h.properties & 0x8000 != 0 && matches!(h.type_code, 6 | 14) {
+            if h.properties & 0x8000 != 0 && matches!(h.type_code, 6 | 14 | 15) {
                 p.insert("dgn.hole".into(), Value::Bool(true));
             }
             // V8 property bit 0x0080 marks an element that is not drawn: hidden tags carry
@@ -500,7 +561,7 @@ impl Mapper {
                 ),
             );
         }
-        linkage_props(&item.el, &mut p);
+        linkage_props(&item.el, &self.palette, &mut p);
         if let Some(problem) = &item.el.problem {
             p.insert("dgn.decode_problem".into(), Value::Text(problem.clone()));
             let t = h.type_code;
@@ -542,6 +603,12 @@ impl Mapper {
                     EntityKind::Point { position: s }
                 } else {
                     EntityKind::Line { start: s, end: e }
+                }
+            }
+            ElementData::LineString { points } if item.el.header.type_code == 33 => {
+                EntityKind::Leader {
+                    vertices: points.iter().map(|p| xf.pt(*p)).collect(),
+                    arrowhead: true,
                 }
             }
             ElementData::LineString { points } => polyline(points, xf, false),
@@ -665,6 +732,10 @@ impl Mapper {
         };
         let mut e = self.base(item, kind);
         self.extra_props(item, &mut e, xf);
+        if let Some(&n) = self.stored_components.get(&item.offset) {
+            e.props
+                .insert("dgn.stored_components".into(), Value::Int(n as i64));
+        }
         Some(e)
     }
 
@@ -717,11 +788,10 @@ impl Mapper {
                     "dgn.justification".into(),
                     Value::Int(i64::from(t.justification)),
                 );
-                e.props
-                    .insert("dgn.font_number".into(), Value::Int(i64::from(t.font)));
+                self.record_font(&mut e.props, t.font);
                 e.props.insert(
                     "dgn.text_encoding".into(),
-                    Value::Text(t.encoding.as_str().into()),
+                    Value::Text(t.encoding_name().into()),
                 );
             }
             ElementData::TextNode(t) => {
@@ -1106,7 +1176,7 @@ impl Mapper {
         // V7 tags and hidden V8 tags without a text size have no usable presentation.
         let display = (t.size[1] > 0.0 && t.size[0] > 0.0).then(|| {
             self.used_fonts.insert(t.font);
-            props.insert("dgn.font_number".into(), Value::Int(i64::from(t.font)));
+            self.record_font(&mut props, t.font);
             props.insert(
                 "dgn.justification".into(),
                 Value::Int(i64::from(t.justification)),
@@ -1156,17 +1226,43 @@ fn style_pattern_mm(s: u32) -> &'static [f64] {
     }
 }
 
-/// [`style_pattern_mm`] in drawing units, `units_per_mm` being the number of drawing units
-/// in one paper millimeter; empty when that is unknown or a length would not be finite.
-fn style_pattern(s: u32, units_per_mm: Option<f64>) -> Vec<f64> {
-    let Some(k) = units_per_mm else {
+/// Dash-gap pattern of the built-in styles in MicroStation line-code units, as MicroStation
+/// draws codes 1, 2, 3 and 5; 4, 6 and 7 keep [`style_pattern_mm`]'s proportions with its
+/// 1.5 mm gap mapped to the 2/3-unit gap.
+fn style_pattern_code(s: u32) -> &'static [f64] {
+    const G: f64 = -2.0 / 3.0;
+    match s {
+        1 => &[1.0 / 600.0, -1.0],
+        2 => &[1.0, G],
+        3 => &[5.0 / 3.0, G],
+        4 => &[2.0, G, 0.0, G],
+        5 => &[0.5, G],
+        6 => &[2.0, G, 0.0, G, 0.0, G],
+        7 => &[8.0 / 3.0, G, 2.0 / 3.0, G],
+        _ => &[],
+    }
+}
+
+/// `pattern` times `k` (drawing units per pattern unit); empty when `k` is unknown or a
+/// length would not be finite.
+fn scaled(pattern: &[f64], k: Option<f64>) -> Vec<f64> {
+    let Some(k) = k else {
         return Vec::new();
     };
-    let pattern: Vec<f64> = style_pattern_mm(s).iter().map(|v| v * k).collect();
+    let pattern: Vec<f64> = pattern.iter().map(|v| v * k).collect();
     if pattern.iter().all(|v| v.is_finite()) {
         pattern
     } else {
         Vec::new()
+    }
+}
+
+/// SHX font file name of a MicroStation font name.
+fn shx_file(name: &str) -> String {
+    if name.to_ascii_lowercase().ends_with(".shx") {
+        name.to_owned()
+    } else {
+        format!("{name}.shx")
     }
 }
 
@@ -1195,7 +1291,7 @@ fn points_value(points: &[UorPoint], xf: &Xf) -> Value {
     )
 }
 
-fn linkage_props(el: &Element, p: &mut Props) {
+fn linkage_props(el: &Element, pal: &[[u8; 3]; 256], p: &mut Props) {
     if el.linkages.is_empty() {
         return;
     }
@@ -1216,6 +1312,27 @@ fn linkage_props(el: &Element, p: &mut Props) {
             }
             LinkageData::Fill { color } => {
                 p.insert("dgn.fill_color".into(), Value::Int(i64::from(*color)));
+                // Extended (V8 > 255) fill indexes have no known RGB: the prop is left out.
+                if let Some([r, g, b]) = palette::lookup(pal, *color) {
+                    let rgb = (i64::from(r) << 16) | (i64::from(g) << 8) | i64::from(b);
+                    p.insert("dgn.fill_rgb".into(), Value::Int(rgb));
+                }
+            }
+            // No `dgn.fill_rgb`: the drawn colour is in the keys, whose byte order is unproven.
+            LinkageData::Raw => {
+                let Some(gradient) = l.gradient_fill() else {
+                    continue;
+                };
+                p.insert(
+                    "dgn.fill_color".into(),
+                    Value::Int(i64::from(gradient.color)),
+                );
+                let keys = gradient.keys.iter().map(|(pos, rgb)| {
+                    let mut k = vec![Value::Float(*pos)];
+                    k.extend(rgb.iter().map(|c| Value::Int(i64::from(*c))));
+                    Value::List(k)
+                });
+                p.insert("dgn.fill_gradient".into(), Value::List(keys.collect()));
             }
             LinkageData::AssocId(id) => {
                 p.insert("dgn.assoc_id".into(), Value::Int(i64::from(*id)));
@@ -2036,6 +2153,35 @@ mod tests {
     }
 
     #[test]
+    fn note_dimensions_become_leaders_from_the_arrow_end() {
+        let mut m = Mapper::new(true, 64);
+        let xf = Xf {
+            origin: [-1000.0, -2000.0, 0.0],
+            scale: 0.001,
+        };
+        let header = ElementHeader {
+            type_code: 33,
+            has_display_header: true,
+            color: 3,
+            ..ElementHeader::default()
+        };
+        let dim = ElementData::LineString {
+            points: vec![[0.0, 0.0, 0.0], [2000.0, 1000.0, 0.0]],
+        };
+        let e = m
+            .entity(&[item(header, dim)], &Node::leaf(0), &xf, 0)
+            .unwrap();
+        assert_eq!(
+            e.kind,
+            EntityKind::Leader {
+                vertices: vec![Point3::new(1.0, 2.0, 0.0), Point3::new(3.0, 3.0, 0.0)],
+                arrowhead: true,
+            }
+        );
+        assert_eq!(e.props.get("dgn.type"), Some(&Value::Int(33)));
+    }
+
+    #[test]
     fn v8_property_bit_0x0080_hides_graphics() {
         let header = |properties: u32| ElementHeader {
             type_code: 3,
@@ -2247,6 +2393,78 @@ mod tests {
             FRAC_PI_2
         ));
         assert_eq!(rotation(&mut m, [pi, 0.0, 0.0, 0.0], true), 0.0);
+    }
+
+    #[test]
+    fn fill_rgb_resolves_palette_indexes_and_omits_extended_ones() {
+        let mut pal = palette::DEFAULT_PALETTE;
+        pal[5] = [200, 10, 20];
+        let fill = |color| linkage::Linkage {
+            offset: 0,
+            id: 0x0041,
+            flags: 0,
+            data: LinkageData::Fill { color },
+            bytes: Vec::new(),
+        };
+        let mut el = item(ElementHeader::default(), ElementData::Unknown).el;
+        el.linkages.push(fill(5));
+        let mut p = Props::new();
+        linkage_props(&el, &pal, &mut p);
+        assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(5)));
+        assert_eq!(p.get("dgn.fill_rgb"), Some(&Value::Int(0xc8_0a14)));
+        el.linkages = vec![fill(300)];
+        let mut p = Props::new();
+        linkage_props(&el, &pal, &mut p);
+        assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(300)));
+        assert!(!p.contains_key("dgn.fill_rgb"));
+        el.linkages[0].data = LinkageData::Raw;
+        let mut bytes = vec![0; 0x38];
+        bytes[4] = 8;
+        bytes[6] = 1;
+        bytes[0x20] = 1;
+        bytes[0x32] = 255;
+        el.linkages[0].bytes = bytes;
+        let mut p = Props::new();
+        linkage_props(&el, &pal, &mut p);
+        assert_eq!(p.get("dgn.fill_color"), Some(&Value::Int(0)));
+        assert!(!p.contains_key("dgn.fill_rgb"));
+        assert_eq!(
+            p.get("dgn.fill_gradient"),
+            Some(&Value::List(vec![Value::List(vec![
+                Value::Float(0.0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(255),
+            ])]))
+        );
+    }
+
+    #[test]
+    fn by_level_and_by_cell_fills_keep_their_index_without_rgb() {
+        let mut m = Mapper::new(false, 64);
+        for color in [0xffff_ffff_u32, 0xffff_fffe] {
+            let mut bytes = vec![0x07, 0x10, 0x41, 0x00, 8, 0, 0, 0];
+            bytes.extend_from_slice(&color.to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            let header = ElementHeader {
+                type_code: 6,
+                has_display_header: true,
+                ..ElementHeader::default()
+            };
+            let mut it = item(header, ElementData::Unknown);
+            it.el.linkages = linkage::parse(&bytes, 0, true, encoding_rs::WINDOWS_1252);
+            let e = m.base(
+                &it,
+                EntityKind::Unknown {
+                    type_name: "test".into(),
+                },
+            );
+            assert_eq!(
+                e.props.get("dgn.fill_color"),
+                Some(&Value::Int(i64::from(color)))
+            );
+            assert!(!e.props.contains_key("dgn.fill_rgb"));
+        }
     }
 
     #[test]
@@ -2589,5 +2807,83 @@ mod tests {
                 .iter()
                 .all(|l| l.pattern.is_empty())
         );
+    }
+
+    #[test]
+    fn font_kinds_and_rsc_names_shape_text_styles() {
+        let mut m = Mapper::new(false, 64);
+        m.fonts.insert(600, "romans".into());
+        m.fonts.insert(1030, "Arial".into());
+        m.used_fonts.extend([3, 150, 600, 1030]);
+        let style = |m: &Mapper, n: u32| {
+            m.text_styles()
+                .into_iter()
+                .find(|s| s.props.get("dgn.font_number") == Some(&Value::Int(i64::from(n))))
+                .unwrap()
+        };
+        // Without a map RSC fonts stay as before.
+        assert_eq!(style(&m, 150).name, "DGN_FONT_150");
+        assert_eq!(style(&m, 150).font, None);
+        let shx = style(&m, 600);
+        assert_eq!(
+            (shx.name.as_str(), shx.font.as_deref()),
+            ("romans", Some("romans.shx"))
+        );
+        assert!(!shx.props.contains_key("dxf.xdata.ACAD"));
+        let tt = style(&m, 1030);
+        assert_eq!(
+            (tt.name.as_str(), tt.font.as_deref()),
+            ("Arial", Some("Arial"))
+        );
+        assert_eq!(
+            tt.props.get("dxf.xdata.ACAD"),
+            Some(&Value::List(vec![
+                Value::List(vec![Value::Int(1000), Value::Text("Arial".into())]),
+                Value::List(vec![Value::Int(1071), Value::Int(0)]),
+            ]))
+        );
+
+        let options = cadkit_core::ReadOptions::default()
+            .with_rsc_font_names([(150, "Vnarial".to_owned())].into());
+        m.apply_options(&options);
+        let rsc = style(&m, 150);
+        assert_eq!(
+            (rsc.name.as_str(), rsc.font.as_deref()),
+            ("Vnarial", Some("Vnarial.shx"))
+        );
+        assert_eq!(m.font_style_name(150), "Vnarial");
+        assert_eq!(style(&m, 3).name, "DGN_FONT_3");
+    }
+
+    #[test]
+    fn line_code_scale_gives_microstation_patterns() {
+        let mut m = Mapper::new(false, 64);
+        m.used_styles.extend([0, 1, 2, 3, 5, 7]);
+        let before = m.linetypes(Some(1.0));
+        m.apply_options(&cadkit_core::ReadOptions::default());
+        assert_eq!(m.linetypes(Some(1.0)), before);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut b = Mapper::new(false, 64);
+            b.apply_options(&cadkit_core::ReadOptions::default().with_line_code_scale(bad));
+            assert_eq!(b.line_code_scale, None);
+            assert_eq!(b.warnings[0].code, "dgn.line_code_scale_invalid");
+        }
+        m.apply_options(&cadkit_core::ReadOptions::default().with_line_code_scale(9.0));
+        let lts = m.linetypes(Some(1.0));
+        let pattern = |name: &str| lts.iter().find(|l| l.name == name).unwrap().pattern.clone();
+        let same = |a: Vec<f64>, b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
+        };
+        assert!(pattern("DGN_SOLID").is_empty());
+        assert!(same(pattern("DGN_DOTTED"), &[0.015, -9.0]));
+        assert!(same(pattern("DGN_MEDIUM_DASH"), &[9.0, -6.0]));
+        assert!(same(pattern("DGN_LONG_DASH"), &[15.0, -6.0]));
+        assert!(same(pattern("DGN_SHORT_DASH"), &[4.5, -6.0]));
+        assert!(same(
+            pattern("DGN_LONG_DASH_SHORT_DASH"),
+            &[24.0, -6.0, 6.0, -6.0]
+        ));
+        // The scale is in master units: independent of the drawing unit.
+        assert_eq!(m.linetypes(None), lts);
     }
 }

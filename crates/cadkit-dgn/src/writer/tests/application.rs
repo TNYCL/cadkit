@@ -152,3 +152,63 @@ fn bylayer_lineweight_resolves_explicit_native_layer_index() {
         assert!(write_v8(&source, &blank, &WriteOptions::default()).is_err());
     }
 }
+
+#[test]
+fn new_levels_round_trip_display_state_without_a_seed_template() {
+    let mut doc = document(false, vec![line().on_layer("Default-state")]);
+    let mut layer = cadkit_core::Layer::new("Custom-state");
+    layer.visible = false;
+    layer.plottable = false;
+    layer.frozen = true;
+    layer.locked = true;
+    doc.layers.push(layer);
+    let bytes = write_v8(&doc, &seed(false), &WriteOptions::default()).unwrap();
+    let back = crate::read(&bytes, &ReadOptions::default()).unwrap();
+    for (name, state) in [
+        ("Default-state", (true, true, false, false)),
+        ("Custom-state", (false, false, true, true)),
+    ] {
+        let layer = back.layers.iter().find(|l| l.name == name).unwrap();
+        assert_eq!(
+            (layer.visible, layer.plottable, layer.frozen, layer.locked),
+            state
+        );
+    }
+}
+
+#[test]
+fn rsc_font_file_mapping_preserves_seed_font_identity() {
+    let source = document(false, vec![Entity::text(Point3::default(), 2.0, "Example")]);
+    let bytes = write_v8(&source, &seed(false), &WriteOptions::default()).unwrap();
+    let options = ReadOptions::default().with_rsc_font_names([(0, "ReviewFont".into())].into());
+    let mapped = crate::read(&bytes, &options).unwrap();
+    assert_eq!(
+        mapped.text_styles[0].font.as_deref(),
+        Some("ReviewFont.shx")
+    );
+    assert_eq!(mapped.text_styles[0].name, "ReviewFont");
+    let rewritten = write_v8(
+        &mapped,
+        &bytes,
+        &WriteOptions::default().with_clear_seed_model(true),
+    )
+    .unwrap();
+    let back = crate::read(&rewritten, &options).unwrap();
+    assert_eq!(
+        mapped.models[0].entities[0].kind,
+        back.models[0].entities[0].kind
+    );
+    let mut renamed = mapped;
+    let EntityKind::Text { style, .. } = &mut renamed.models[0].entities[0].kind else {
+        panic!("text")
+    };
+    *style = Some("UnrelatedFont".into());
+    assert!(
+        write_v8(
+            &renamed,
+            &bytes,
+            &WriteOptions::default().with_clear_seed_model(true)
+        )
+        .is_err()
+    );
+}

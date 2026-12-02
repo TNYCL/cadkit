@@ -7,7 +7,7 @@ use crate::native::{
     v8::{Page, RawElement},
 };
 use cadkit_core::LimitKind;
-use cadkit_core::{Attribute, Entity, Error, Result, Value};
+use cadkit_core::{Attribute, Error, Props, Result, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Type word bit of a complex header (a table header, a cell definition).
@@ -57,6 +57,13 @@ fn is_level_entry(b: &[u8]) -> bool {
 
 fn is_component(b: &[u8]) -> bool {
     crate::le::u32_at(b, 0).is_some_and(|v| v & COMPLEX_COMPONENT != 0)
+}
+
+/// Only an alias supplied for this specific text or displayed tag can stand
+/// in for an external RSC font. An edited style still undergoes seed lookup.
+pub(super) fn rsc_alias(props: &Props, name: &str) -> bool {
+    matches!(props.get("dgn.font_number"), Some(Value::Int(0..=255)))
+        && matches!(props.get("dgn.rsc_font_alias"), Some(Value::Text(alias)) if alias == name)
 }
 
 pub(super) struct Tables {
@@ -269,7 +276,12 @@ impl Tables {
             .ok_or_else(|| Error::limit(LimitKind::Capacity, "DGN element ids".into()))?;
         Ok(self.last_id)
     }
-    pub fn level(&mut self, name: Option<&str>, time: f64) -> Result<u32> {
+    pub fn level(
+        &mut self,
+        name: Option<&str>,
+        layer: Option<&cadkit_core::Layer>,
+        time: f64,
+    ) -> Result<u32> {
         let name = name.unwrap_or("Default");
         if let Some(id) = self.levels.get(name) {
             return Ok(*id);
@@ -291,6 +303,25 @@ impl Tables {
         f64_at(&mut b, 24, time)?;
         u32_at(&mut b, 0x20, level)?;
         u32_at(&mut b, 0x24, u32::MAX)?;
+        // Seed entries stay intact. A newly allocated level gets its own display state.
+        if b.len() < 0x2c {
+            b.resize(0x2c, 0);
+        }
+        let old_flags = crate::le::u32_at(&b, 0x28).unwrap_or(0);
+        let mut flags = old_flags & !0x5070_0000;
+        if layer.is_none_or(|l| l.visible) {
+            flags |= 0x0020_0000;
+        }
+        if layer.is_none_or(|l| l.plottable) {
+            flags |= 0x0040_0000;
+        }
+        if layer.is_some_and(|l| l.frozen) {
+            flags |= 0x4000_0000;
+        }
+        if layer.is_some_and(|l| l.locked) {
+            flags |= 0x1010_0000;
+        }
+        u32_at(&mut b, 0x28, flags)?;
         // A template entry carries its own level's code; a new level takes the next one.
         if b.len() >= LEVEL_CODE + 4 {
             self.max_level_code = self
@@ -305,8 +336,8 @@ impl Tables {
         Ok(level)
     }
 
-    pub fn font(&self, entity: &Entity, style: Option<&str>) -> Result<u32> {
-        let explicit = match entity.props.get("dgn.font_number") {
+    pub fn font(&self, props: &Props, style: Option<&str>) -> Result<u32> {
+        let explicit = match props.get("dgn.font_number") {
             Some(Value::Int(n)) => {
                 Some(u32::try_from(*n).map_err(|_| Error::invalid(0, "invalid DGN font number"))?)
             }
@@ -318,6 +349,12 @@ impl Tables {
                 || self.font_entries.iter().any(|(_, n)| *n == number)
                 || self.referenced_fonts.contains(&number)
         };
+        if let Some(number) = explicit
+            && style.is_some_and(|s| rsc_alias(props, s))
+            && known(number)
+        {
+            return Ok(number);
+        }
         // Every number the seed's font table gives `name`: a name stored twice with two
         // numbers is ambiguous, unless the text names one of them explicitly.
         let named: Option<BTreeSet<u32>> = match style {
@@ -367,16 +404,6 @@ impl Tables {
         }
     }
 
-    /// Font number of a named style for a displayed tag; `None` style uses font 0.
-    pub fn tag_font(&self, props: &cadkit_core::Props, style: Option<&str>) -> Result<u32> {
-        let mut probe = Entity::new(cadkit_core::EntityKind::Point {
-            position: cadkit_core::Point3::default(),
-        });
-        if let Some(number) = props.get("dgn.font_number") {
-            probe.props.insert("dgn.font_number".into(), number.clone());
-        }
-        self.font(&probe, style)
-    }
     pub fn tag(&mut self, attribute: &Attribute) -> Result<(u64, u16, u16)> {
         let name = &attribute.set;
         let value_type = match attribute.value {

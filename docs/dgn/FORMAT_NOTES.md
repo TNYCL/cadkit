@@ -235,8 +235,8 @@ records); own structural counts.
 | Bit | Reader | Evidence |
 |---|---|---|
 | `0x0800` | selects the record's point layout: set = 3D (3 doubles per point, quaternion), clear = 2D (2 doubles, angle), whatever the model header's 2D flag says | set on every private record; all 1,061,848 private lines, line strings and shapes have the 3D layout, the 27,751 of the 11 models flagged 2D included; public: Water's 66,053 records (2D model) have the 3D layout and test_dgnv8's 17 records without the bit the 2D layout in a 3D model; no counter-example. The writer sets it from the model dimension |
-| `0x8000` | `dgn.hole` on shapes (6) and complex shapes (14) only | graphic pages: one cell header (2) and one shape (6) in the private corpus, two of each in test_dgnv8 (oracle: the shape is a hole ring in a cell); shared cell definitions (`Dgn^Nm`): 107,730 nested cell headers and 2,835 ellipses carry it, without a filled sibling. A cell header is no hole, so the bit becomes `dgn.hole` only where a hole ring can be; elsewhere it stays in `dgn.properties` |
-| `0x0080` | `Entity::visible = false` on V8 graphics (issue #25) | TreeText's 13,808 hidden tags, all with an empty range; no other record of the public or private corpus. That graphics other than tags are hidden by it rests on the external report (issue #25) only; see "Hidden graphics" |
+| `0x8000` | `dgn.hole` on shapes (6), complex shapes (14) and ellipses (15) only | graphic pages: one cell header (2) and one shape (6) in the private corpus, two of each in test_dgnv8 (oracle: the shape is a hole ring in a cell); ellipses in cells with a filled shape, which MicroStation draws as holes; shared cell definitions (`Dgn^Nm`): 107,730 nested cell headers and 2,835 ellipses carry it, without a filled sibling. A cell header is no hole, so the bit becomes `dgn.hole` only where a hole ring can be; elsewhere it stays in `dgn.properties` |
+| `0x0080` | `Entity::visible = false` on V8 graphics (issue #25) | TreeText's 13,808 hidden tags, all with an empty range; MicroStation oracle: three type-17 texts (two in one private 2D file, one in another; properties `0x4681` / `0x0680`, at the global origin) carry it and MicroStation's own DXF export omits them, while every other text is exported. The DXF writer keeps them as TEXT with code 60 = 1 |
 | `0x0200`, `0x0400` | kept raw | private: 1,339,377 / 1,315,435 records; related to the type-word flags `0x0080` / `0x0040` but not one to one; meaning unknown |
 | `0x1000` | kept raw; a text with it gets no range-derived length | private: 20,304 records — every shape with a fill linkage `0x0041` (20,163), 39 shapes without one and 102 texts, 101 of whose ranges are the square origin ± L (L the stored length), not the text box; public: 85,580 records and TreeText's 13,808 tags. Meaning not established |
 | `0x4000` | kept raw | private 1, public 2 |
@@ -266,12 +266,13 @@ store 3 doubles and a quaternion `(w, x, y, z)`. All coordinates are UOR doubles
 | 94 raster frame | see [Raster attachments](#raster-attachments) | private corpus (2,029 frames) |
 | 90, 91, 92, 93 raster attachment (control) | see [Raster attachments](#raster-attachments) | private corpus |
 | 96 table header | `0x0C` table number (1 levels, 2 fonts, 4 level filters, …), `0x20` u32 entry count | all V8 samples |
-| 95 table entry, table 1 (level) | `0x20` u32 level id (what elements store at `0x0C`), `0x24` u32 parent (`ffffffff` none), `0x28` u32 flags (raw), `0x5C` u32 level code (240-byte entries), name = string linkage 1, description = 2 | test_dgnv8 ("Default" = 64), TreeText (2 levels), private (370) |
+| 95 table entry, table 1 (level) | `0x20` u32 level id (what elements store at `0x0C`), `0x24` u32 parent (`ffffffff` none), `0x28` u32 flags (raw in `dgn.level_flags`; `0x00200000` displayed → `Layer.visible`, `0x40000000` frozen → `Layer.frozen`, `0x00400000` plottable → `Layer.plottable`, locking sets `0x10100000` → `Layer.locked` from `0x10000000`; per-view level display is not in the table), `0x5C` u32 level code (240-byte entries), name = string linkage 1, description = 2 | test_dgnv8 ("Default" = 64), TreeText (2 levels), private (370); flags: MicroStation oracle B1 (one level toggled per save, flag diff) |
 | Level code (`0x5C`) | The number users see for a level, independent of the id: one 0 per table (on "Default"), the nonzero codes of a table are distinct (918 of 918 tables), a level name found in two or more files carries the same code in 717 of 721 cases but the same id in only 57, and code equals id in 561 of 205,849 entries. The writer gives a new level the next code above the table's highest | private structural count |
-| Second level table | Most private 3D files (261/293; plans 3/274) hold a second type-96 table-1 header in a later `Dgn^Nm` page with its own type-95 entries whose level ids repeat ids of the first table (1–9 and 64). Elements carry the id only; a reader that lets the later entry win shows them on the second table's level. The writer keeps the first definition of an id, renumbers later ones above the highest id and keeps one header; since 0.3.5 the later tables' entries follow the first table's last entry on its page, and the XAttributes of the dropped headers are dropped | private structural count |
+| Second level table | Most private 3D files (261/293; plans 3/274) hold a second type-96 table-1 header in a later `Dgn^Nm` page with its own type-95 entries whose level ids repeat ids of the first table (1-9 and 64). Elements carry the id only. MicroStation shows the first entry of an id (name and on/frozen/plot flags); ids that first appear after the table starts repeating do not exist in MicroStation and no element of the samples uses them (oracle B2). The reader keeps one layer per id from its first entry and drops a late-only id unless an element references it (then its first entry). The writer keeps the first definition of an id, renumbers later ones above the highest id and keeps one header; since 0.3.5 the later tables' entries follow the first table's last entry on its page, and the XAttributes of the dropped headers are dropped | private structural count; MicroStation oracle B2 |
 | 95 table entry, table 2 (font) | `0x28` u32 font number, `0x2C` u16 name bytes, `0x2E` UTF-16 name | test_dgnv8 ("Arial" = 1024) |
 | 5 color table (level slot 1) | `0x20` u16 screen flag, `0x22` 256 RGB triples, first = color 255 (V7 order assumed), then u16 length + table file name | private sample (layout of the triples inferred from the trailing name) |
 | 36 | multi-line (assumed); not decoded → Unknown. One sample only (test_dgnv8, ODA, 296 bytes, property `0x0800`): `0x7C` u16 1, `0x7E` u16 3, `0xF8` f64 1.0, `0x100` 3 doubles (0, 10000, 20000) UOR — the oracle's `LINESTRING Z (0 1 2)` (one point); a hint, not a layout | oracle shows a 1-point line string |
+| 33 dimension | Only note dimensions (leaders) are decoded: `0x04` u32 size in words (220 for 2 points, 244 for 3), `0x08` u32 attribute offset in words (200 / 224), `0x85` u8 dimension type (53 = note, MicroStation `msdDimTypeNote`), `0x87` u8 point count, `0x130 + 0x30 × i` point i as 3 doubles (UOR, also in 2D files; the 48-byte record's other fields are unknown). Point 1 is the arrow end. Mapped to `EntityKind::Leader` (arrowhead) through the points in order when the type is 53, the count is ≥ 2 and every point is finite and lies before the attribute offset, which must lie inside the element; anything else stays Unknown. The note text is a separate text node | MicroStation oracle B5: all 98 type-33 elements of one private 2D file are note dimensions (90 with 2 points, 8 with 3); its DXF export writes one LEADER per element with exactly these points (cadkit matches all 98 within 1e-9 m). Other dimension types are not in any sample |
 | 66 (`Dgn~Mh`) | model header, below | all |
 
 ### Level entry symbology
@@ -295,8 +296,8 @@ The reader gives every layer from such an entry `Layer.color` (palette color of 
 index 0 included: index 0 is a color like any other) and the props `dgn.color_index`,
 `dgn.level_weight_raw` and `dgn.level_style_raw`; it sets no `Layer.lineweight` or
 `Layer.linetype` and does not use the layer's `dgn.weight` / `dgn.style`, which the writer
-interprets. Through the reader's own level mapping (a level id defined by two tables takes the
-later entry's name, open question 15) 813 of the 854 by-level colored elements are on a layer
+interprets. Through the reader's level mapping as it was then (a level id defined by two tables
+took the later entry's name; since oracle B2 the first entry wins) 813 of the 854 by-level colored elements were on a layer
 with a nonzero color index. 104-byte entries (all three public V8 samples) are unchanged: their
 symbology fields are not located (`0x3C`, `0x4C` and `0x5C` are 1 on the used level and 0 on
 "Default"), and their layers keep `Color::ByLayer`.
@@ -319,7 +320,9 @@ flags (`0x10` user data), `u16 +2` linkage id. V8 zero padding ends the area. V7
 |---|---|---|
 | `0x56D2` string | `+4` u32 string id, `+8` u32 byte length (no terminator counted), `+0C` bytes (`ff fd` = UTF-16LE, else 8-bit) | model/cell/level/tag-set names, raster paths |
 | `0x56D0` dependency | `+4` u16 application id, `+6` u16 value, `+8` u8 copy option, `+9` u8 root type, `+0A` u16 root count; root type 2/3: u64 ids from `+0C`; type 9/10: 16-byte roots, id in the second half (`+14`). MicroStation 8.11 tag targets: value 1, copy option 2, root type 9, root `01 00 00 00 00 00 01 00` + id, then 28 zero bytes (56 bytes in all) | tags (`0x2717` → set, `0x2710` → target), rasters (`0x271B`) |
-| `0x0041` fill | V7: fill color byte `+8`; V8: u32 `+8` (meaning of the value unverified) | test_dgnv8, smalltest |
+| `0x0041` fill | V7: fill color byte `+8`; V8 (`+4` u16 kind 8, `+6` u16 mode 0 = solid): u32 `+8`, a color index like the header's: raw in `dgn.fill_color`, palette-resolved (0-255) in `dgn.fill_rgb` (`0xRRGGBB`; extended indexes > 255 get none; `0xFFFFFFFF` by level and `0xFFFFFFFE` by cell keep only `dgn.fill_color`). MicroStation fills only closed elements carrying it: shapes (6), complex shapes (14), full ellipses (15), at any depth (cells, shared-cell definitions), in the element's own fill color; lines (3) with the linkage and complex components are not filled; hole shapes in a cell cut its filled solids, and a cell of filled holes without a filled solid is drawn filled. When the shared cells a cell places (35) hold holes, their solids and holes count as the cell's: one area, drawn and exported after the rest of the model, and the shared cells add no fill of their own | test_dgnv8, smalltest; MicroStation oracle (B3): its DXF export of 9 private files has one HATCH/SOLID per such element and one multi-loop HATCH per hole cell, BYLAYER/BYBLOCK hatches for by-level/by-cell fills, the same fill colors up to its ACI mapping; one private V7 file has two cells placing 5 and 4 shared cells (a solid in one, holes in the rest), exported as single HATCHes of 143 and 100 loops, the last two model-space entities, and a cell placing a solid shared cell and a hole shared cell, exported as one 10-loop HATCH |
+| `0x0041` gradient fill (V8) | kind 8, mode 1, 72 bytes (at least `0x28` required): `+8` u32 0, `+0x10` f64 (1.0 or 0), `+0x18` f64 angle (0), `+0x20` u16 key count (2), `+0x22` u16 1, keys of 16 bytes from `+0x28`: f64 position, then 3 colour bytes. The colour at `+8` is not the drawn one, so no `dgn.fill_rgb` is written (no HATCH); `dgn.fill_color` keeps the raw value and `dgn.fill_gradient` the keys as `[position, byte0, byte1, byte2]`. The byte order is unproven: stored `00 00 ff` / `66 66 cc` were exported by MicroStation as RGB (0,255,0) / (102,204,102), i.e. R = byte0 or byte1, G = byte2 | MicroStation oracle B8: three gradient fills in shared-cell definitions of one private 3D file, both keys of each equal; its DXF export writes gradient HATCHes (450 = 1, LINEAR) |
+| `0x0041` kind 9 (V8) | 16 bytes, `+6` u16 1, `+8` f64 (0.01); no fill colour: kept as a raw linkage (only its id in `dgn.linkage_ids`), no `dgn.fill_color` / `dgn.fill_rgb`. Any other V8 kind/mode is kept raw too | 44 linkages of one private 3D file, on lines, arcs, B-splines and a cell (not fillable) |
 | `0x7D2F` association id | `+4` u32 | GDAL |
 | `0x80D4` | `07 10 d4 80 00 02 00 00 00 00 00 00`, then `+0C` u32 code page: 1252 on every TreeText text, 1254 on the texts of Turkish MicroStation 8.11 files; taken as the text's code page | TreeText, private corpus |
 
@@ -475,7 +478,7 @@ stream end (found by scanning, as ezdgn does).
 | `0x50`, `0x58` | f64 | master unit numerator / denominator (units per meter; m = 1/1) | m in all samples |
 | `0x60`, `0x68` | f64 | sub unit numerator / denominator (mm = 1000/1) | test_dgnv8 (mm), Safe (m = 1/1) |
 | `0x90` | 6 × i64 | model extents (UOR) | |
-| `0xC8` | 3 × f64 | global origin (UOR; 0 in all samples) | |
+| `0x70` | 3 × f64 | global origin (UOR) | Nonzero in seven private samples. Checked against the application-reported origin and DXF extents. Earlier versions read `0xC8`, whose meaning is unknown. |
 | `0xE0` | f64 | UOR per master unit (10000 / 10) | oracle coordinates |
 | `0xE8`… | f64 | further unit data (1, 1, 1e7, …; not decoded) | |
 
@@ -530,6 +533,42 @@ inside `offset + 38 + 2·total_words` (B-spline headers: `offset + 40 + 2·desc_
 skipped (counted in `dgn.deleted_count`). Records without a display header and types 5,
 8, 66 are design data, not entities.
 
+Wrapped lengths: `total_words` (u16 at 36) and the count (u16 at 38 of 7, 12, 14, 18, 19)
+wrap past 128 KiB / 65,536 records (one private V7 file: 8 complex shapes and the 8 shared
+cell definitions (34) holding them, the largest count 123,554 stored as 58,018). The count
+is the number of records inside the description, nested headers and their components
+included (all 3,205 unwrapped counted headers of that file match it). Repair, in order, for
+each header that is not deleted (record boundaries: every record, deleted or control
+included, and the end of the stream):
+
+1. A header that is not itself a component takes the end of the following run of component
+   records when that end lies `k · 131,072` bytes past the stored end and passes the count.
+   Cells (2, 34) have no count, so their wrapped end can land on a component boundary; this
+   rule catches it (all 8 shared cell definitions of that file).
+2. The stored end is kept when it is on a boundary and the count matches mod 65,536.
+3. Otherwise the largest `end + k · 131,072` inside the enclosing header that passes (a
+   count repeats every 65,536 records: in that file the shape storing 58,018 matches at
+   k = 30 and at k = 64, its true end).
+4. Else one inside the component run but past the enclosing header, when every enclosing
+   header ending before it can itself move by multiples of 131,072 to a boundary (and
+   count) holding it: a nested cell whose wrapped end hit a boundary grows to hold the shape
+   its count repaired.
+5. Else a stored end on a boundary is kept as stored (a wrong count alone moves nothing),
+   and one off the grid becomes the end of the component run (bounded by the enclosing
+   header).
+
+Headers whose end changed get one aggregated `dgn.v7_complex_length_wrapped` warning per
+file (any rule above, wrapped or not), stating the first one's offset, stored words and
+count, with the number of repaired headers.
+
+MicroStation itself reads such a complex shape only up to the stored length: it fills the
+components that start before the stored end (a nested chain whole), closed by a straight
+segment; the rest is drawn as loose elements (oracle: its HATCH loops for that file have
+exactly 1179, 1687, 1692 and 673 vertices, the stored components of four wrapped shapes).
+The repaired shape keeps all components; the count of the stored ones goes to
+`dgn.stored_components` (complex shapes 14 whose end was repaired and that lose
+components), which the DXF writer uses for the fill boundary only.
+
 ## Mapping decisions
 
 - **Coordinates**: UOR → master units of the first model (`Document::units`); other models
@@ -563,15 +602,22 @@ skipped (counted in `dgn.deleted_count`). Records without a display header and t
   definition) the pattern is empty and the name and `dgn.style` identify the style. The
   millimetre lengths are cadkit's own choice, not file data (dash, gap, …; 0 = dot):
 
-  | Style | Name | Paper pattern (mm) |
-  |---|---|---|
-  | 1 | `DGN_DOTTED` | 0, −1.5 |
-  | 2 | `DGN_MEDIUM_DASH` | 3, −1.5 |
-  | 3 | `DGN_LONG_DASH` | 6, −1.5 |
-  | 4 | `DGN_DOT_DASH` | 4.5, −1.5, 0, −1.5 |
-  | 5 | `DGN_SHORT_DASH` | 1.5, −1.5 |
-  | 6 | `DGN_DASH_DOUBLE_DOT` | 4.5, −1.5, 0, −1.5, 0, −1.5 |
-  | 7 | `DGN_LONG_DASH_SHORT_DASH` | 6, −1.5, 1.5, −1.5 |
+  | Style | Name | Paper pattern (mm) | `line_code_scale` pattern (units u) |
+  |---|---|---|---|
+  | 1 | `DGN_DOTTED` | 0, −1.5 | 1/600, −1 |
+  | 2 | `DGN_MEDIUM_DASH` | 3, −1.5 | 1, −2/3 |
+  | 3 | `DGN_LONG_DASH` | 6, −1.5 | 5/3, −2/3 |
+  | 4 | `DGN_DOT_DASH` | 4.5, −1.5, 0, −1.5 | 2, −2/3, 0, −2/3 |
+  | 5 | `DGN_SHORT_DASH` | 1.5, −1.5 | 1/2, −2/3 |
+  | 6 | `DGN_DASH_DOUBLE_DOT` | 4.5, −1.5, 0, −1.5, 0, −1.5 | 2, −2/3, 0, −2/3, 0, −2/3 |
+  | 7 | `DGN_LONG_DASH_SHORT_DASH` | 6, −1.5, 1.5, −1.5 | 8/3, −2/3, 2/3, −2/3 |
+
+  `ReadOptions::line_code_scale` (length u of the line-code unit in master units) replaces
+  the paper pattern with MicroStation's line-code pattern times u (independent of
+  `meters_per_unit`). Codes 1, 2, 3 and 5 are measured from MicroStation (oracle B4); 4, 6
+  and 7 were not observed and keep the paper proportions with the 1.5 mm gap set to 2/3 u.
+  MicroStation's u is 0.006 × the view-1 width; u = 9 suits metre-unit cadastral sheets.
+  A non-finite or non-positive value is ignored with warning `dgn.line_code_scale_invalid`.
 - **Text**: the stored origin is the **lower-left corner** of the text box for every
   justification. Evidence: GDAL dgnlib documents it ("Bottom left corner of text") and its
   writer computes text bounds from it; smalltest's center-center text has origin x = range
@@ -587,7 +633,15 @@ skipped (counted in `dgn.deleted_count`). Records without a display header and t
   estimate; `dgn.text_length_estimated = true`).
   `end_point = None`. The stored origin is kept in `dgn.origin`, the length in
   `dgn.text_length`, the code in `dgn.justification`. Width factor = width / height.
-  Style = font name (font table) or `DGN_FONT_n`; one `TextStyle` per font. Checks:
+  Style = font name (font table) or `DGN_FONT_n`; one `TextStyle` per font. Font numbers
+  (oracle B7): RSC `< 256`, SHX `512..1024` (font file `<name>.shx`), TrueType `>= 1024`
+  (font = family name, plus `dxf.xdata.ACAD = [[1000, family], [1071, 0]]` as AutoCAD
+  styles carry; 1071 = regular since DGN bold/italic belong to the text, not the font, and
+  MicroStation's export also writes it). RSC fonts have no file
+  name in the DGN: `ReadOptions::rsc_font_names` selects style `<name>` and font file `<name>.shx` for V7 and V8.
+  The reader records the supplied alias on the text or displayed tag. When that style is
+  written back to DGN, it resolves through the original font number known to the seed.
+  Text node fonts need no style: the node's child texts carry the same font. Checks:
   smalltest's center-center anchor equals the range center within 1e-6; the oracle texts
   (all left-top) keep their CSV point in `dgn.origin` with the anchor one height above it
   along the rotated Y axis; all 12,623 TreeText texts are left-bottom (anchor = origin,
@@ -707,9 +761,9 @@ skipped (counted in `dgn.deleted_count`). Records without a display header and t
 - **Hidden graphics** (issue #25): a V8 element with a display header and
   property bit `0x0080` maps with `Entity::visible = false` (the raw word stays in
   `dgn.properties`). The bit marks hidden tags in TreeText (13,808 of 13,808), and the
-  report states that other DGN readers do not draw graphics carrying it; no graphic
-  element of the public or private corpus has it, so the change is verified on synthetic
-  records only. It applies to every display-header element alike: raster frames, cell and
+  report states that other DGN readers do not draw graphics carrying it; MicroStation's
+  DXF export omits the three hidden texts of the private samples (oracle, "Property
+  word"). It applies to every display-header element alike: raster frames, cell and
   complex headers (their children keep their own bits; an invisible group hides them in
   renderers that skip invisible entities) and standalone tags. V7 is unchanged: GDAL
   dgnlib's property flags (`DGNPF_*`) give `0x0080` no meaning. The writer sets the bit
@@ -742,7 +796,8 @@ skipped (counted in `dgn.deleted_count`). Records without a display header and t
   `dgn.stream_unreadable`, `dgn.model_header`, `dgn.model_index`, `dgn.v7_truncated`,
   `dgn.v7_units`, `dgn.unknown_element.type_N`, `dgn.decode_failed.type_N`,
   `dgn.tag_target_missing`, `dgn.raster_unlinked`, `dgn.bspline_knots`, `dgn.depth_limit`,
-  `dgn.complex_count`, `dgn.color_extended_unresolved`
+  `dgn.complex_count`, `dgn.color_extended_unresolved`, `dgn.v7_complex_length_wrapped`,
+  `dgn.line_code_scale_invalid`
   (repeated issues are aggregated with a count).
 
 ## Tag sets in props
@@ -773,11 +828,11 @@ Precedence per string kind (`text.rs`; issue #26):
 
 | String kind | Rules, first match wins |
 |---|---|
-| V8 string linkages `0x56D2` (level, model, cell, shared cell and tag set names, descriptions, unit labels, raster file names and paths) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit text; `ff fe` + anything else → UTF-16LE after a byte-order mark; else 8-bit. UTF-16 stops at the first NUL unit, an odd trailing byte is ignored |
-| V8 text payloads (17) and text tag values (37) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit; else 8-bit (no byte-order-mark rule: none was seen) |
+| V8 string linkages `0x56D2` (level, model, cell, shared cell and tag set names, descriptions, unit labels, raster file names and paths) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit text; `ff fe` + anything else → UTF-16LE after a byte-order mark (UTF-16 stops at the first NUL unit, an odd trailing byte is ignored); then the `fe ff` and `ef bb bf` rules of V8 text payloads; else 8-bit |
+| V8 text payloads (17) and text tag values (37) | `ff fd` → UTF-16LE; `ff fe 01 00` → marked 8-bit; `ff fe` / `fe ff` → UTF-16LE / UTF-16BE only if the rest has even length, at most one trailing NUL unit, no lone surrogate and no control character but tab/CR/LF; `ef bb bf` + valid UTF-8 (to the first NUL) → UTF-8; else 8-bit. An explicit byte-order mark is a marker, not sniffing: text without one is never guessed |
 | UTF-16 fields without a marker: model index names and descriptions, font table names | UTF-16LE; a leading `ff fe` byte-order mark is dropped |
 | Tag set definition strings (type 39 / V7 66 body) | `ff fd` → UTF-16LE to the NUL unit; else NUL-terminated 8-bit (unchanged) |
-| V7 text | `ff fd` → 16-bit units as GDAL dgnlib reads them; else 8-bit (unchanged) |
+| V7 text | `ff fd` → 16-bit units as GDAL dgnlib reads them; `ef bb bf` + valid UTF-8 → UTF-8; else 8-bit |
 
 `ff fe 01 00` keeps its meaning in string linkages too: ezdgn documents it on MicroStation
 CONNECT unit labels and cell names. Read as UTF-16 after a byte-order mark it would start
@@ -825,17 +880,14 @@ An external pass with the acceptance kit settles several of these for the applic
 used; [ACCEPTANCE.md](ACCEPTANCE.md#7-open-questions-this-pass-can-settle) lists which and
 the observation each needs.
 
-1. **Level flags and level symbology.** Flags (`0x28` of level entries) are not decoded;
-   layers are reported visible, unfrozen, unlocked, with the raw value in
-   `dgn.level_flags`. Observed: test_dgnv8 "Default" (used) `0x02600002`; TreeText and Water
-   "Default" (unused) `0x026F0002` and the used level `0x02670002`; private corpus (202,506
-   distinct level ids): `0x026F0006` (202,185), `0x02670006` (315), `0x02600006` (4),
-   `0x03600006` (2), and bit `0x00080000` is set on 99.75 % of the used and 99.90 % of the
-   unused levels — no bit separates an observable state. Symbology: the color index of
+1. **Level symbology.** Flags (`0x28` of level entries) are decoded since MicroStation oracle
+   B1 (see the level entry row): `0x00200000` on, `0x40000000` frozen, `0x00400000`
+   plottable; locking sets both `0x10000000` and `0x00100000` and the reader takes
+   `0x10000000` (which of the two MicroStation tests alone is not known); the raw value stays in
+   `dgn.level_flags`. Symbology: the color index of
    240-byte entries is located (`0x48`, [Level entry symbology](#level-entry-symbology));
    weight (`0x44`) and style (`0x40`) are weak and kept raw; the fields of 104-byte entries
-   (the layout of the three public samples) are not located. Settled by: a file saved with a
-   level switched off, frozen or locked next to the same file before; a file with a level
+   (the layout of the three public samples) are not located. Settled by: a file with a level
    whose weight and style are set to known nonzero values and elements that use them by
    level; a file with 104-byte level entries and a colored level.
 2. **B-spline "closed"**: both test_dgnv8 curves have `0x6C = 0x22` (bit `0x80` clear) and
@@ -858,20 +910,20 @@ the observation each needs.
 5. **Storage vs master unit**: `0xE0` is used as UOR per master (matches the oracle);
    `0xE8`/`0xF0` might be a storage unit definition — irrelevant while both are 1/1, as in
    all 570 V8 files. Settled by: a file whose storage unit differs from its master unit.
-6. **Type 33 dimensions, 36 multi-lines, 26/28 V8 knots and weights, 18/19 bodies**: left
-   Unknown / unverified. The private graphic pages hold only types 2, 3, 4, 6, 14, 15, 17, 37
-   and 94, all decoded. Type 36 has one degenerate public sample (one point, see the element
-   table). Settled by: files with dimensions, multi-lines, non-uniform or rational B-splines
-   and 18/19 headers.
+6. **Type 33 dimensions other than notes (53), 36 multi-lines, 26/28 V8 knots and weights,
+   18/19 bodies**: left Unknown / unverified. Note dimensions are read as leaders. The
+   private graphic pages hold only types 2, 3, 4, 6, 14, 15, 17, 37 and 94, all decoded.
+   Type 36 has one degenerate public sample (one point, see the element table). Settled by:
+   files with other dimension types, multi-lines, non-uniform or rational B-splines and
+   18/19 headers.
 7. **V7 tag targets**: not attached. GDAL dgnlib reads only the set number (68), tag number
    (72), type (74), length (150) and value (154) of a tag element and has no reader or
    writer code for the tag-to-element association; no public V7 sample contains tags and the
    private corpus has no V7 file. Settled by: a V7 file with tags attached to elements.
 8. **Hidden flag** `0x0080`: on tags inferred from one file (TreeText, 13,808 tags with an
-   empty range); on other graphics taken from issue #25 (reported externally with counts; no
-   record outside TreeText's tags carries the bit in the public or private corpus). V7's bit
-   `0x0080` stays uninterpreted. Settled by: a file with a hidden graphic element that is not
-   a tag.
+   empty range); on other graphics from issue #25 and three hidden texts of two private
+   files that MicroStation's DXF export omits (oracle). V7's bit `0x0080` stays
+   uninterpreted. Open: hidden graphics other than texts and tags.
 9. **Text length estimate**: V7 rotated text and V8 text without a stored length and without
    a usable range (rotated, bit `0x1000`, range not at the origin) use `characters ×
    character width`, which is exact only for fixed-pitch fonts (MicroStation's stored
@@ -899,13 +951,9 @@ the observation each needs.
 14. **Model header prefix dwords** `+4` and `+8`: non-zero in every private file and in
     TreeText, meaning unknown; the writer keeps the seed's values. The first dword's
     relation to the page count is an observation (see "Model header").
-15. **Repeated level ids**: 3,343 private level entries repeat the id of an entry of an
-    earlier level table (see "Second level table"), and 1,885 of them have a different
-    `0x48` color. The reader names
-    an element's layer after the later entry (and gives it that entry's color), the writer
-    keeps the first definition; which entry MicroStation shows is not known. Settled by: a
-    file where the two definitions differ, with MicroStation's display of an element on that
-    id.
+15. **Repeated level ids**: settled by MicroStation oracle B2: MicroStation shows the first
+    entry of a repeated id; the reader and the writer both keep the first definition (see
+    "Second level table").
 16. **Property bits** `0x0200`, `0x0400`, `0x1000`, `0x4000`: kept raw, meaning unknown
     (counts under "Property word"). Settled by: files saved before and after the
     corresponding edit (new / modified element, fill, …).
@@ -1176,7 +1224,7 @@ written as given at `0x2C`. 0–7 are the standard styles; other numbers (custom
 `0x7FFFFFFF`) are not checked against the seed, whose line style table has not been
 located (open question 13); the reader reports values from `0x7FFFFF00` up without a
 linetype. Existing seed level settings are retained;
-writing arbitrary neutral level flags, custom fonts/linetypes, CAD props and
+changing existing seed level flags, custom fonts/linetypes, CAD props and
 layout/application semantics is not implemented. This is new geometry export,
 not general lossless Document-to-DGN roundtripping.
 

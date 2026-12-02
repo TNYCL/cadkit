@@ -154,8 +154,29 @@ linetypes, text styles and dimension styles that are referenced but undefined ar
   R2004+; R2000 uses the nearest ACI. The dimension measurement (42) is written for R2007+.
 * **Spaces** — `Model`s of kind `Model` after the first, and every `Layout`/`Sheet`, become layouts. A document
   without layouts gets an empty `Layout1`.
+* **STYLE xdata** - `TextStyle.props` `dxf.xdata.<APPID>` are written after group 4 (R2000+, not R12) with
+  their APPID registered, as for entities (DGN TrueType fonts carry `ACAD` `1000 family`). Styles created only
+  from Text/MText references carry none.
 * **Groups** are flattened (children are written in place); the group name goes to XDATA
-  `CADKIT_GROUP` (`1000 name`) on each child. `Group.origin` is dropped.
+  `CADKIT_GROUP` (`1000 name`) on each child. `Group.origin` is dropped. A `ComplexChain` / `ComplexShape`
+  group whose children (lines, polylines, circular arcs and ellipses, nested complex groups) meet end to end
+  within floating-point round-off at the two endpoints is written as one polyline (LWPOLYLINE; POLYLINE on R12 or when not flat;
+  closed for a shape, arcs as bulges, direction
+  inferred from the meeting endpoints) with the group's own layer and symbology; a gap, a spline, a
+  non-circular ellipse, another child kind or bulged parts off one plane keep the flattened output.
+* **DGN fill** (R2000+; R12 has no HATCH) - an entity with `dgn.fill_rgb` (or `dgn.fill_color` `0xFFFFFFFF` by
+  level / `0xFFFFFFFE` by cell) that is a closed DGN element (shape 6 as a closed polyline, complex shape 14, full
+  circle/ellipse 15), at any depth (model space, cells, block definitions) but not a component of a complex
+  chain/shape, gets one HATCH SOLID written just before its outline: fill color as true color (420 on R2004+,
+  nearest ACI in 62; ByLayer/ByBlock for by-level/by-cell fills), no linetype, the element's layer. Boundary: the
+  polyline, the circle/ellipse edge, or the complex shape's chained loop where gaps of any size are bridged by
+  straight segments as MicroStation fills them (`dxf.write.fill_skipped` when no planar loop can be built). A
+  group, or a block definition's top level, whose children include `dgn.hole` shapes and a filled closed solid
+  groups boundaries by plane. On each plane with solids and holes it writes one HATCH in the first solid's
+  fill color. INSERT arrays receive the fill at every rotated, unscaled row/column offset. Before expanding
+  shared fills, all placements are charged against a document-wide budget of five million work units
+  (block visits, boundary vertices and layer-name bytes). An excess returns `LimitExceeded(Work)`. Without a filled solid the holes are ordinary elements (filled when they carry a fill, as MicroStation
+  draws them). Fill on open elements (lines) and gradient fills (`dgn.fill_gradient`) are ignored.
 * **Unknown** entities are skipped with a `dxf.write.skipped` warning, except `dxf.ATTDEF` which is rebuilt from
   its props. INSERTs of undefined blocks, VIEWPORTs outside paper space, empty polylines and unusable
   splines/hatches are skipped with a warning.

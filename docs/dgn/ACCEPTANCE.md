@@ -269,8 +269,7 @@ only; record the version.
 | Relative raster paths and the built-in attachment group ("Raster attachments") | display of the built-in group and resolution of a bare name from the DGN's folder not confirmed | 11.1–11.2, and the full path the saved 11 stores. |
 | Code page of 8-bit tag text ("Strings") | cadkit decodes 8-bit tags with the fallback code page | 06.2, and whether the saved 06 stores the tag as 8-bit or UTF-16. |
 
-Questions this kit does not reach: level flags (open question 1 beyond colour), B-spline
-closure (2), extended colours (3), sheet models (4), storage units (5), unmodelled element
-types (6), V7 tags (7), complex counts (11), byte-order-marked names (12), custom line
-styles (13), repeated level ids (15) and the unknown property bits (16). They need files with
-those features, as FORMAT_NOTES states for each.
+Questions this kit does not reach: B-spline closure (2), extended colours (3), sheet models
+(4), storage units (5), unmodelled element types (6), V7 tags (7), complex counts (11),
+byte-order-marked names (12), custom line styles (13) and the unknown property bits (16).
+They need files with those features, as FORMAT_NOTES states for each.

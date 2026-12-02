@@ -1109,7 +1109,10 @@ fn normalize_attribute_for_dgn(
                 .strip_prefix("DGN_FONT_")
                 .and_then(|s| s.parse::<u32>().ok())
                 .is_some_and(|n| known_font_numbers.contains(&n));
-            if !known_fonts.contains(style) && !dgn_font_ok {
+            if !known_fonts.contains(style)
+                && !dgn_font_ok
+                && !super::tables::rsc_alias(&attr.props, style)
+            {
                 display.style = None;
             }
         }
@@ -1214,7 +1217,10 @@ fn normalize_entity_for_dgn(
                     .strip_prefix("DGN_FONT_")
                     .and_then(|rest| rest.parse::<u32>().ok())
                     .is_some_and(|n| known_font_numbers.contains(&n));
-                if !known_fonts.contains(s) && !dgn_font_ok {
+                if !known_fonts.contains(s)
+                    && !dgn_font_ok
+                    && !super::tables::rsc_alias(&entity.props, s)
+                {
                     *style = None;
                 }
             }

@@ -80,6 +80,43 @@ pub struct Linkage {
     pub bytes: Vec<u8>,
 }
 
+/// V8 gradient data from a kind-8, mode-1 fill linkage.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GradientFill {
+    /// Stored colour field, distinct from the drawn gradient.
+    pub color: u32,
+    /// Position and three colour bytes for each complete key, in file order.
+    pub keys: Vec<(f64, [u8; 3])>,
+}
+
+impl Linkage {
+    /// Decodes gradient keys on demand from a raw V8 fill linkage.
+    pub fn gradient_fill(&self) -> Option<GradientFill> {
+        let b = &self.bytes;
+        if self.id != FILL_LINKAGE
+            || self.data != LinkageData::Raw
+            || le::u16_at(b, 4)? != 8
+            || le::u16_at(b, 6)? != 1
+        {
+            return None;
+        }
+        let count = usize::from(le::u16_at(b, 0x20)?);
+        let keys = b
+            .get(0x28..)?
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .take(count)
+            .filter_map(|key| Some((le::f64_at(key, 0)?, le::array::<3>(key, 8)?)))
+            .collect();
+        Some(GradientFill {
+            color: le::u32_at(b, 8)?,
+            keys,
+        })
+    }
+}
+
 /// Splits the attribute area `attr` (starting at element offset `base`) into linkages.
 ///
 /// `v8` selects V8 rules: zero padding ends the area instead of being read as DMRS.
@@ -211,14 +248,17 @@ fn decode(id: u16, b: &[u8], v8: bool, enc: TextDecoder) -> LinkageData {
                 roots,
             }
         }
-        FILL_LINKAGE => {
-            let color = if v8 {
-                le::u32_at(b, 8)
-            } else {
-                le::u8_at(b, 8).map(u32::from)
-            };
-            color.map_or(LinkageData::Raw, |color| LinkageData::Fill { color })
-        }
+        // V8: `+4` u16 kind, `+6` u16 mode; kind 8 mode 0 is solid, mode 1 gradient. Kind 9
+        // (16 bytes, an f64 at `+8`, on lines and arcs) holds no fill colour.
+        FILL_LINKAGE if v8 => match (le::u16_at(b, 4), le::u16_at(b, 6)) {
+            (Some(8), Some(0)) => {
+                le::u32_at(b, 8).map_or(LinkageData::Raw, |color| LinkageData::Fill { color })
+            }
+            _ => LinkageData::Raw,
+        },
+        FILL_LINKAGE => le::u8_at(b, 8).map_or(LinkageData::Raw, |c| LinkageData::Fill {
+            color: u32::from(c),
+        }),
         ASSOC_ID_LINKAGE => le::u32_at(b, 4).map_or(LinkageData::Raw, LinkageData::AssocId),
         CODEPAGE_LINKAGE if v8 => le::u32_at(b, 12)
             .filter(|&cp| cp > 0 && cp < 65536)
@@ -307,5 +347,43 @@ mod tests {
         let l = parse(&[0xff, 0x10, 0xd2, 0x56, 1], 0, true, enc());
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].data, LinkageData::Raw);
+    }
+
+    #[test]
+    fn v8_fill_kind_and_mode() {
+        let mut a = vec![0u8; 72];
+        a[..8].copy_from_slice(&[0x23, 0x10, 0x41, 0x00, 8, 0, 1, 0]);
+        a[0x20] = 2;
+        a[0x22] = 1;
+        a[0x30..0x33].copy_from_slice(&[0x66, 0x66, 0xcc]);
+        a[0x38..0x40].copy_from_slice(&1.0f64.to_le_bytes());
+        a[0x40..0x43].copy_from_slice(&[0x66, 0x66, 0xcc]);
+        let l = parse(&a, 0, true, enc());
+        assert_eq!(
+            l[0].gradient_fill(),
+            Some(GradientFill {
+                color: 0,
+                keys: vec![(0.0, [0x66, 0x66, 0xcc]), (1.0, [0x66, 0x66, 0xcc])],
+            })
+        );
+        // A linkage too short for its declared keys keeps the ones that fit.
+        let mut s = a[..0x38].to_vec();
+        s[0] = 0x1b;
+        let l = parse(&s, 0, true, enc());
+        assert_eq!(
+            l[0].gradient_fill(),
+            Some(GradientFill {
+                color: 0,
+                keys: vec![(0.0, [0x66, 0x66, 0xcc])],
+            })
+        );
+        let mut f = vec![0x07, 0x10, 0x41, 0x00, 9, 0, 1, 0];
+        f.extend(0.01f64.to_le_bytes());
+        assert_eq!(parse(&f, 0, true, enc())[0].data, LinkageData::Raw);
+        let solid = [0x07, 0x10, 0x41, 0x00, 8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse(&solid, 0, true, enc())[0].data,
+            LinkageData::Fill { color: 3 }
+        );
     }
 }
