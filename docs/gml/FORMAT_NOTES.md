@@ -44,7 +44,14 @@ boundaries must contain inline `LinearRing` elements.
 `to_document` is a projection, recorded as `gml.neutral_projection`. Select a LoD
 with `ImportOptions`; otherwise all LoDs appear. It cannot reconstruct original
 semantic relationships after arbitrary CAD edits. Use the native document for
-preserving CityGML.
+preserving CityGML. Document-level `gml.srs_name` prefers the root
+`gml:boundedBy/gml:Envelope/@srsName` and otherwise takes the first `srsName` in XML
+document order (bounded by `limits`). EPSG unit inference (`infer_srs_units`) parses
+`EPSG:NNNN`, OGC URNs (including version segments), OGC HTTP/HTTPS CRS URIs, and
+compound CRS horizontal components. Polygons whose ring winding is reversed by an
+enclosing `<gml:OrientableSurface orientation="-">` record the net reversal parity in
+`gml.orientable_reversed` (`Bool`) so consumers round-tripping native geometry can
+preserve original ring orientation.
 
 `from_document` / `write_document` (and `from_document_with_report` /
 `write_document_with_report`) require an explicit CRS identifier and LoD.

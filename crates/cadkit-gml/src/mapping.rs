@@ -97,16 +97,71 @@ fn assign_default_layer(entity: &mut Entity, layer_name: &str) {
     }
 }
 
-/// Extracts an EPSG numeric code from an OGC URN, HTTP URI, or `EPSG:NNNN` string.
+/// Extracts an EPSG numeric code from an OGC URN, HTTP/HTTPS URI, or `EPSG:NNNN` string.
 fn parse_epsg_code(srs: &str) -> Option<u32> {
     let trimmed = srs.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let idx = lower.rfind("epsg")?;
-    let tail = trimmed.get(idx + 4..)?.trim_start_matches([':', '/']);
-    let digits_end = tail
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(tail.len());
-    tail.get(..digits_end)?.parse::<u32>().ok()
+    let idx = lower.find("epsg")?;
+    let mut tail = trimmed.get(idx + 4..)?;
+    // For compound CRS URIs/URNs, inspect the first (horizontal) CRS component.
+    if let Some(end) = tail.find(['&', ',', '?', ')', ' ', '\t', '\r', '\n']) {
+        tail = tail.get(..end)?;
+    }
+    if tail
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".xml"))
+    {
+        tail = tail.get(4..)?;
+    }
+    let tail = tail.trim_start_matches([':', '/', '#']);
+    let code_str = tail.split([':', '/', '#']).rfind(|seg| !seg.is_empty())?;
+    if !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code = code_str.parse::<u32>().ok()?;
+    (code > 0).then_some(code)
+}
+
+/// Selects the canonical document `srsName` in XML document order, preferring the root
+/// `gml:boundedBy/gml:Envelope/@srsName` when present.
+fn select_document_srs<'a>(root: &'a Element, limits: &cadkit_core::Limits) -> Option<&'a str> {
+    for child in root.elements() {
+        if child.name.is(GML, "boundedBy") {
+            for grand in child.elements() {
+                if grand.name.is(GML, "Envelope")
+                    && let Some(srs) = grand
+                        .attribute("", "srsName")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    return Some(srs);
+                }
+            }
+        }
+    }
+    // Fall back to bounded pre-order (document order) DFS across all elements.
+    let mut stack: Vec<(&'a Element, u32)> = vec![(root, 0)];
+    let mut visited = 0u64;
+    let max_depth = limits.max_depth.min(256);
+    while let Some((elem, depth)) = stack.pop() {
+        if depth >= max_depth || visited >= limits.max_objects {
+            break;
+        }
+        visited += 1;
+        if let Some(srs) = elem
+            .attribute("", "srsName")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(srs);
+        }
+        for child in elem.children.iter().rev() {
+            if let Node::Element(child_elem) = child {
+                stack.push((child_elem, depth + 1));
+            }
+        }
+    }
+    None
 }
 
 /// Infers linear coordinate units when `srsName` identifies a well-known projected or
@@ -362,6 +417,13 @@ impl Importer<'_> {
                         for ring in interiors {
                             ring.reverse();
                         }
+                        let reversed = matches!(
+                            entity.props.get("gml.orientable_reversed"),
+                            Some(Value::Bool(true))
+                        );
+                        entity
+                            .props
+                            .insert("gml.orientable_reversed".into(), Value::Bool(!reversed));
                     }
                     EntityKind::Group { children, .. } => todo.extend(children.iter_mut()),
                     _ => {}
@@ -488,7 +550,7 @@ pub fn to_document(
         model.name = "CityModel".into();
         model
     });
-    if let Some(srs) = nodes.iter().find_map(|(e, _)| e.attribute("", "srsName")) {
+    if let Some(srs) = select_document_srs(&source.root, &read.limits) {
         if let Some(units) = infer_srs_units(srs) {
             doc.units = units;
         }
@@ -496,4 +558,192 @@ pub fn to_document(
             .insert("gml.srs_name".into(), Value::Text(srs.into()));
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_epsg_code_handles_ogc_http_https_urn_and_short_forms() {
+        assert_eq!(parse_epsg_code("EPSG:5254"), Some(5254));
+        assert_eq!(parse_epsg_code("urn:ogc:def:crs:EPSG::5254"), Some(5254));
+        assert_eq!(parse_epsg_code("urn:ogc:def:crs:EPSG:9.9:5254"), Some(5254));
+        assert_eq!(
+            parse_epsg_code("http://www.opengis.net/def/crs/EPSG/0/5254"),
+            Some(5254)
+        );
+        assert_eq!(
+            parse_epsg_code("https://www.opengis.net/def/crs/EPSG/0/5254"),
+            Some(5254)
+        );
+        assert_eq!(
+            parse_epsg_code("http://www.opengis.net/gml/srs/epsg.xml#5254"),
+            Some(5254)
+        );
+        assert_eq!(
+            parse_epsg_code(
+                "http://www.opengis.net/def/crs-compound?1=http://www.opengis.net/def/crs/EPSG/0/5254&2=http://www.opengis.net/def/crs/EPSG/0/5773"
+            ),
+            Some(5254)
+        );
+        assert_eq!(
+            parse_epsg_code("urn:ogc:def:crs,crs:EPSG::5254,crs:EPSG::5773"),
+            Some(5254)
+        );
+        assert_eq!(
+            parse_epsg_code("http://www.opengis.net/def/crs/EPSG/0/foo"),
+            None
+        );
+        assert_eq!(parse_epsg_code("EPSG:0"), None);
+        assert_eq!(
+            infer_srs_units("http://www.opengis.net/def/crs/EPSG/0/5254").map(|u| u.unit),
+            Some(LengthUnit::Meter)
+        );
+        assert_eq!(
+            infer_srs_units("https://www.opengis.net/def/crs/EPSG/0/5254").map(|u| u.unit),
+            Some(LengthUnit::Meter)
+        );
+    }
+
+    #[test]
+    fn to_document_prefers_root_envelope_srs_and_marks_reversed_orientable_surfaces() {
+        let gml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CityModel xmlns="http://www.opengis.net/citygml/2.0"
+           xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+           xmlns:gml="http://www.opengis.net/gml">
+  <gml:boundedBy>
+    <gml:Envelope srsName="https://www.opengis.net/def/crs/EPSG/0/5254" srsDimension="3">
+      <gml:lowerCorner>0 0 0</gml:lowerCorner>
+      <gml:upperCorner>10 10 10</gml:upperCorner>
+    </gml:Envelope>
+  </gml:boundedBy>
+  <cityObjectMember>
+    <bldg:Building gml:id="B1">
+      <bldg:lod2MultiSurface>
+        <gml:MultiSurface srsName="EPSG:4326">
+          <gml:surfaceMember>
+            <gml:OrientableSurface orientation="-">
+              <gml:baseSurface>
+                <gml:Polygon gml:id="P1">
+                  <gml:exterior>
+                    <gml:LinearRing>
+                      <gml:posList>0 0 0 10 0 0 10 10 0 0 0 0</gml:posList>
+                    </gml:LinearRing>
+                  </gml:exterior>
+                </gml:Polygon>
+              </gml:baseSurface>
+            </gml:OrientableSurface>
+          </gml:surfaceMember>
+          <gml:surfaceMember>
+            <gml:OrientableSurface orientation="-">
+              <gml:baseSurface>
+                <gml:OrientableSurface orientation="-">
+                  <gml:baseSurface>
+                    <gml:Polygon gml:id="P2">
+                      <gml:exterior>
+                        <gml:LinearRing>
+                          <gml:posList>0 0 1 10 0 1 10 10 1 0 0 1</gml:posList>
+                        </gml:LinearRing>
+                      </gml:exterior>
+                    </gml:Polygon>
+                  </gml:baseSurface>
+                </gml:OrientableSurface>
+              </gml:baseSurface>
+            </gml:OrientableSurface>
+          </gml:surfaceMember>
+        </gml:MultiSurface>
+      </bldg:lod2MultiSurface>
+    </bldg:Building>
+  </cityObjectMember>
+</CityModel>"#;
+        let native = crate::read_native(gml, &ReadOptions::default()).unwrap();
+        let doc = to_document(&native, &ImportOptions::default(), &ReadOptions::default()).unwrap();
+        assert_eq!(
+            doc.props.get("gml.srs_name"),
+            Some(&Value::Text(
+                "https://www.opengis.net/def/crs/EPSG/0/5254".into()
+            ))
+        );
+        assert_eq!(doc.units.unit, LengthUnit::Meter);
+
+        fn find_polygon_by_id<'a>(entities: &'a [Entity], target_id: &str) -> Option<&'a Entity> {
+            for ent in entities {
+                match &ent.kind {
+                    EntityKind::Polygon { .. }
+                        if ent.props.get("gml.id") == Some(&Value::Text(target_id.into())) =>
+                    {
+                        return Some(ent);
+                    }
+                    EntityKind::Group { children, .. } => {
+                        if let Some(found) = find_polygon_by_id(children, target_id) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let p1 = find_polygon_by_id(&doc.models[0].entities, "P1").expect("P1 polygon");
+        assert_eq!(
+            p1.props.get("gml.orientable_reversed"),
+            Some(&Value::Bool(true))
+        );
+        let p2 = find_polygon_by_id(&doc.models[0].entities, "P2").expect("P2 polygon");
+        assert_eq!(
+            p2.props.get("gml.orientable_reversed"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn to_document_falls_back_to_document_order_srs_when_root_envelope_has_none() {
+        let gml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CityModel xmlns="http://www.opengis.net/citygml/2.0"
+           xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+           xmlns:gml="http://www.opengis.net/gml">
+  <cityObjectMember>
+    <bldg:Building gml:id="B1">
+      <bldg:lod2MultiSurface>
+        <gml:MultiSurface srsName="EPSG:5254">
+          <gml:surfaceMember>
+            <gml:Polygon gml:id="P1">
+              <gml:exterior>
+                <gml:LinearRing>
+                  <gml:posList>0 0 0 10 0 0 10 10 0 0 0 0</gml:posList>
+                </gml:LinearRing>
+              </gml:exterior>
+            </gml:Polygon>
+          </gml:surfaceMember>
+        </gml:MultiSurface>
+      </bldg:lod2MultiSurface>
+    </bldg:Building>
+  </cityObjectMember>
+  <cityObjectMember>
+    <bldg:Building gml:id="B2">
+      <bldg:lod2MultiSurface>
+        <gml:MultiSurface srsName="EPSG:4326">
+          <gml:surfaceMember>
+            <gml:Polygon gml:id="P2">
+              <gml:exterior>
+                <gml:LinearRing>
+                  <gml:posList>0 0 0 10 0 0 10 10 0 0 0 0</gml:posList>
+                </gml:LinearRing>
+              </gml:exterior>
+            </gml:Polygon>
+          </gml:surfaceMember>
+        </gml:MultiSurface>
+      </bldg:lod2MultiSurface>
+    </bldg:Building>
+  </cityObjectMember>
+</CityModel>"#;
+        let native = crate::read_native(gml, &ReadOptions::default()).unwrap();
+        let doc = to_document(&native, &ImportOptions::default(), &ReadOptions::default()).unwrap();
+        assert_eq!(
+            doc.props.get("gml.srs_name"),
+            Some(&Value::Text("EPSG:5254".into()))
+        );
+        assert_eq!(doc.units.unit, LengthUnit::Meter);
+    }
 }

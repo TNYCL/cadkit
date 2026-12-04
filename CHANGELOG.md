@@ -148,6 +148,14 @@ All notable changes are recorded here. The format follows
   and leave its remaining components loose in model space. The end is now moved by
   multiples of 128 KiB to the record boundary whose element count matches, with a
   `dgn.v7_complex_length_wrapped` warning per repaired header.
+- CityGML (`cadkit-gml`): `parse_epsg_code` now handles OGC HTTP/HTTPS CRS URIs with
+  version segments (such as `http(s)://www.opengis.net/def/crs/EPSG/0/5254`), versioned
+  OGC URNs, `epsg.xml#NNNN`, and compound CRS horizontal components instead of stopping
+  at the `/0/` version segment; `to_document` selects `gml.srs_name` from the root
+  `gml:boundedBy/gml:Envelope/@srsName` first and otherwise in XML document order;
+  polygons reversed by `<gml:OrientableSurface orientation="-">` record the net reversal
+  parity in `gml.orientable_reversed`; and `tkgm::preflight` accepts `https://` OGC TUREF
+  CRS URIs alongside `http://`, `urn:`, and `EPSG:`.
 
 ## [0.5.4] - 2026-11-16
 
