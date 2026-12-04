@@ -335,7 +335,8 @@ fn run(
             let code = srs
                 .strip_prefix("EPSG:")
                 .or_else(|| srs.strip_prefix("urn:ogc:def:crs:EPSG::"))
-                .or_else(|| srs.strip_prefix("http://www.opengis.net/def/crs/EPSG/0/"));
+                .or_else(|| srs.strip_prefix("http://www.opengis.net/def/crs/EPSG/0/"))
+                .or_else(|| srs.strip_prefix("https://www.opengis.net/def/crs/EPSG/0/"));
             if !matches!(
                 code,
                 Some("5253" | "5254" | "5255" | "5256" | "5257" | "5258" | "5259")
@@ -488,4 +489,30 @@ fn run(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_accepts_https_opengis_turef_srs_uri() {
+        let gml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CityModel xmlns="http://www.opengis.net/citygml/2.0"
+           xmlns:gml="http://www.opengis.net/gml">
+  <gml:boundedBy>
+    <gml:Envelope srsName="https://www.opengis.net/def/crs/EPSG/0/5254" srsDimension="3">
+      <gml:lowerCorner>500000 4400000 0</gml:lowerCorner>
+      <gml:upperCorner>500010 4400010 10</gml:upperCorner>
+    </gml:Envelope>
+  </gml:boundedBy>
+</CityModel>"#;
+        let doc = crate::read_native(gml, &cadkit_core::ReadOptions::default()).unwrap();
+        let report = preflight(&doc, Profile::CityModelTender, &Limits::default()).unwrap();
+        assert!(
+            !report.issues.iter().any(|i| i.code == "tkgm.crs"),
+            "HTTPS OGC TUREF URI should be accepted: {:?}",
+            report.issues
+        );
+    }
 }
