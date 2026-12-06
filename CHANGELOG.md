@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-06
+
 ### Changed
 
 - `cadkit-scene`: `Plan2d::prepare`, `frame` and `near` visit only the chunks whose grid
@@ -777,7 +779,8 @@ Fixed during development, before this first release:
 - No automatic TKGM/CityMax building inference or receiving-system acceptance.
 - DWG R13 (AC1012) is untested; entity coverage of all readers is still growing.
 
-[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/TNYCL/cadkit/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/TNYCL/cadkit/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/TNYCL/cadkit/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/TNYCL/cadkit/compare/v0.5.2...v0.5.3
