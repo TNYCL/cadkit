@@ -6,10 +6,15 @@
 //! the first-order rounding error of that representation against
 //! [`Plan2dOptions::screen_error_budget_px`]; a chunk that exceeds it is returned to the
 //! caller's CPU path for that frame instead of being drawn imprecisely.
+//!
+//! An object larger than its chunk's cell makes the chunk reach beyond that cell. Each group
+//! keeps an upper bound of that reach, so [`Plan2d::prepare`], [`Plan2d::frame`] and
+//! [`Plan2d::near`] look only at the cells that can meet the canvas or area instead of every
+//! chunk of the store: panning a large plan costs what is on screen, not the whole drawing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{FRAC_PI_2, TAU};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,6 +28,11 @@ use crate::{GroupId, ObjectId};
 /// Chunk buffer slots and content generations are unique in the process, so two stores
 /// that share one renderer never mistake each other's buffers for current.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Largest cell index a query computes from coordinates. Below it the rounding of cell edges
+/// stays far under one cell, which the query adds as slack; beyond it the whole group is
+/// visited.
+const CELL_INDEX_LIMIT: f64 = (1u64 << 48) as f64;
 
 fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
@@ -277,7 +287,6 @@ struct Chunk {
     cpu: BTreeSet<ObjectId>,
     /// Union of the members' bounds; a superset after a removal until [`Plan2d::prepare`].
     bounds: Option<Bounds2>,
-    stale_bounds: bool,
     slot: u64,
     generation: u64,
     instances: Option<Arc<Instances>>,
@@ -293,6 +302,17 @@ struct Instances {
     extent: f64,
 }
 
+/// Where the chunks of one group can reach.
+#[derive(Debug, Default)]
+struct GroupCells {
+    /// Chunks in the group.
+    chunks: usize,
+    /// Upper bound of how far the bounds of any chunk of the group extend beyond its grid
+    /// cell, in model units; infinite when that cannot be stated. It grows with insertions
+    /// and is tightened by [`Plan2d::prepare`] after removals.
+    spill: f64,
+}
+
 /// Persistent chunked 2D store; see the [module documentation](self).
 #[derive(Debug, Default)]
 pub struct Plan2d {
@@ -302,6 +322,12 @@ pub struct Plan2d {
     chunks: BTreeMap<ChunkKey, Chunk>,
     /// Objects without bounds; drawn by the caller every frame.
     always: BTreeSet<ObjectId>,
+    groups: BTreeMap<GroupId, GroupCells>,
+    /// Chunks whose bounds are a superset after a removal, tightened by [`Self::prepare`]
+    /// without visiting the other chunks.
+    stale: BTreeSet<ChunkKey>,
+    /// Groups whose spill may be loose after a removal.
+    loose: BTreeSet<GroupId>,
 }
 
 impl Plan2d {
@@ -356,13 +382,13 @@ impl Plan2d {
                     x: (center.x / size).floor() as i64,
                     y: (center.y / size).floor() as i64,
                 };
+                let created = !self.chunks.contains_key(&key);
                 let chunk = self.chunks.entry(key).or_insert_with(|| Chunk {
                     origin: Point2::new((key.x as f64 + 0.5) * size, (key.y as f64 + 0.5) * size),
                     ids: BTreeSet::new(),
                     labelled: BTreeSet::new(),
                     cpu: BTreeSet::new(),
                     bounds: None,
-                    stale_bounds: false,
                     slot: next_id(),
                     generation: 0,
                     instances: None,
@@ -377,6 +403,10 @@ impl Plan2d {
                 chunk.bounds = Some(merge_bounds(chunk.bounds, bounds));
                 chunk.instances = None;
                 chunk.generation = next_id();
+                let spill = cell_spill(key, chunk.bounds, size);
+                let cells = self.groups.entry(key.group).or_default();
+                cells.chunks += usize::from(created);
+                cells.spill = cells.spill.max(spill);
                 entry.chunk = Some(key);
             }
             None => {
@@ -400,10 +430,21 @@ impl Plan2d {
             chunk.cpu.remove(&id);
             if chunk.ids.is_empty() {
                 self.chunks.remove(&key);
+                self.stale.remove(&key);
+                if let Some(cells) = self.groups.get_mut(&key.group) {
+                    cells.chunks = cells.chunks.saturating_sub(1);
+                    if cells.chunks == 0 {
+                        self.groups.remove(&key.group);
+                        self.loose.remove(&key.group);
+                    } else {
+                        self.loose.insert(key.group);
+                    }
+                }
             } else {
-                chunk.stale_bounds = true;
                 chunk.instances = None;
                 chunk.generation = next_id();
+                self.stale.insert(key);
+                self.loose.insert(key.group);
             }
         }
         true
@@ -414,6 +455,9 @@ impl Plan2d {
         self.entries.clear();
         self.chunks.clear();
         self.always.clear();
+        self.groups.clear();
+        self.stale.clear();
+        self.loose.clear();
     }
 
     /// Objects whose bounds may intersect `area` in a shown group, in id order, plus every
@@ -437,18 +481,17 @@ impl Plan2d {
                     .is_some_and(|e| group_shown(e.item.group))
             })
             .collect();
-        for (key, chunk) in &self.chunks {
-            if !group_shown(key.group) || !hit(chunk.bounds) {
-                continue;
+        self.each_chunk(Some(area), &group_shown, |_, chunk| {
+            if hit(chunk.bounds) {
+                result.extend(
+                    chunk
+                        .ids
+                        .iter()
+                        .copied()
+                        .filter(|id| self.entries.get(id).is_some_and(|e| hit(e.item.bounds))),
+                );
             }
-            result.extend(
-                chunk
-                    .ids
-                    .iter()
-                    .copied()
-                    .filter(|id| self.entries.get(id).is_some_and(|e| hit(e.item.bounds))),
-            );
-        }
+        });
         result
     }
 
@@ -457,22 +500,37 @@ impl Plan2d {
     /// returned to the CPU path.
     pub fn prepare(&mut self, view: &PlanView, group_shown: impl Fn(GroupId) -> bool) {
         let entries = &self.entries;
-        for chunk in self.chunks.values_mut().filter(|chunk| chunk.stale_bounds) {
-            chunk.bounds = chunk
-                .ids
-                .iter()
-                .filter_map(|id| entries.get(id).and_then(|entry| entry.item.bounds))
-                .reduce(|a, b| merge_bounds(Some(a), b));
-            chunk.stale_bounds = false;
+        for key in std::mem::take(&mut self.stale) {
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                chunk.bounds = chunk
+                    .ids
+                    .iter()
+                    .filter_map(|id| entries.get(id).and_then(|entry| entry.item.bounds))
+                    .reduce(|a, b| merge_bounds(Some(a), b));
+            }
+        }
+        let size = self.options.chunk_size;
+        for group in std::mem::take(&mut self.loose) {
+            let spill = self
+                .chunks
+                .range(group_keys(group))
+                .map(|(key, chunk)| cell_spill(*key, chunk.bounds, size))
+                .fold(0., f64::max);
+            if let Some(cells) = self.groups.get_mut(&group) {
+                cells.spill = spill;
+            }
         }
         let cull = Cull::new(view);
         let margin = self.options.stroke_margin_px;
-        for (key, chunk) in &mut self.chunks {
-            if chunk.instances.is_none()
-                && group_shown(key.group)
-                && cull.intersects(chunk.bounds, margin)
-            {
-                chunk.instances = Some(Arc::new(encode_chunk(entries, chunk)));
+        let mut missing = Vec::new();
+        self.each_chunk(cull.area(margin), group_shown, |key, chunk| {
+            if chunk.instances.is_none() && cull.intersects(chunk.bounds, margin) {
+                missing.push(*key);
+            }
+        });
+        for key in missing {
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                chunk.instances = Some(Arc::new(encode_chunk(&self.entries, chunk)));
             }
         }
     }
@@ -504,9 +562,9 @@ impl Plan2d {
             )
         };
         let mut plan = PlanFrame::default();
-        for (key, chunk) in &self.chunks {
-            if !group_shown(key.group) || !cull.intersects(chunk.bounds, label_margin) {
-                continue;
+        self.each_chunk(cull.area(label_margin), &group_shown, |key, chunk| {
+            if !cull.intersects(chunk.bounds, label_margin) {
+                return;
             }
             let hidden = hidden.get(key);
             if !cull.intersects(chunk.bounds, stroke_margin) {
@@ -519,7 +577,7 @@ impl Plan2d {
                         .copied()
                         .filter(|id| visible(id)),
                 );
-                continue;
+                return;
             }
             let draw = match (&chunk.instances, gpu) {
                 (Some(instances), true) => chunk_draw(
@@ -551,7 +609,7 @@ impl Plan2d {
                     .copied()
                     .filter(|id| visible(id)),
             );
-        }
+        });
         plan.cpu.extend(self.always.iter().copied().filter(|id| {
             self.entries
                 .get(id)
@@ -562,6 +620,93 @@ impl Plan2d {
         }
         plan
     }
+
+    /// Calls `visit` in drawing order for the chunks of shown groups whose grid cells, grown
+    /// by the group's spill, can meet `area`: a superset of the chunks whose bounds meet it,
+    /// which callers still test. `None` visits every chunk of the shown groups.
+    fn each_chunk(
+        &self,
+        area: Option<Bounds2>,
+        group_shown: impl Fn(GroupId) -> bool,
+        mut visit: impl FnMut(&ChunkKey, &Chunk),
+    ) {
+        let size = self.options.chunk_size;
+        for (&group, cells) in &self.groups {
+            if !group_shown(group) {
+                continue;
+            }
+            let key = |x, y| ChunkKey { group, x, y };
+            match area.and_then(|area| cell_span(area, cells.spill, size)) {
+                // One range lookup per column; a scan of the group is cheaper once there
+                // are more columns than chunks (zoomed far out).
+                Some((columns, rows))
+                    if columns.end().abs_diff(*columns.start()) < cells.chunks as u64 =>
+                {
+                    for x in columns {
+                        for (key, chunk) in self
+                            .chunks
+                            .range(key(x, *rows.start())..=key(x, *rows.end()))
+                        {
+                            visit(key, chunk);
+                        }
+                    }
+                }
+                _ => {
+                    for (key, chunk) in self.chunks.range(group_keys(group)) {
+                        visit(key, chunk);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every chunk key of `group`.
+fn group_keys(group: GroupId) -> RangeInclusive<ChunkKey> {
+    let key = |x, y| ChunkKey { group, x, y };
+    key(i64::MIN, i64::MIN)..=key(i64::MAX, i64::MAX)
+}
+
+/// How far `bounds` extend beyond the grid cell of `key`, in model units; infinite when that
+/// cannot be stated (no or non-finite bounds, non-finite chunk size).
+fn cell_spill(key: ChunkKey, bounds: Option<Bounds2>, size: f64) -> f64 {
+    let Some(bounds) = bounds else {
+        return f64::INFINITY;
+    };
+    let (left, bottom) = (key.x as f64 * size, key.y as f64 * size);
+    let reach = [
+        left - bounds.min.x,
+        bounds.max.x - (left + size),
+        bottom - bounds.min.y,
+        bounds.max.y - (bottom + size),
+    ];
+    if reach.iter().all(|value| value.is_finite()) {
+        reach.into_iter().fold(0., f64::max)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Columns and rows of the grid cells that, grown by `spill`, can meet `area`; `None` when
+/// they cannot be computed reliably (non-finite or inverted input, a chunk size that is not
+/// positive, indices beyond [`CELL_INDEX_LIMIT`]), and the whole group has to be visited.
+fn cell_span(
+    area: Bounds2,
+    spill: f64,
+    size: f64,
+) -> Option<(RangeInclusive<i64>, RangeInclusive<i64>)> {
+    if !(size.is_finite() && size > 0.) {
+        return None;
+    }
+    // One extra cell on each side absorbs the rounding of cell edges and of the area.
+    let reach = spill + size;
+    let cell = |value: f64| {
+        let index = (value / size).floor();
+        (index.abs() < CELL_INDEX_LIMIT).then_some(index as i64)
+    };
+    let columns = cell(area.min.x - reach)?..=cell(area.max.x + reach)?;
+    let rows = cell(area.min.y - reach)?..=cell(area.max.y + reach)?;
+    (!columns.is_empty() && !rows.is_empty()).then_some((columns, rows))
 }
 
 /// Visible model rectangle of a view; no culling when the view is degenerate.
@@ -577,6 +722,19 @@ impl Cull {
             && half.iter().all(|h| h.is_finite() && *h > 0.);
         // The canvas center need not lie on the pixel grid; keep one pixel of slack.
         Self(valid.then_some((view.center, [half[0] + 1., half[1] + 1.], view.zoom)))
+    }
+
+    /// The canvas grown by `margin` logical pixels as a model rectangle, at least as large
+    /// as the one [`Self::intersects`] tests; `None` when the view is degenerate.
+    fn area(&self, margin: f64) -> Option<Bounds2> {
+        let (center, half, zoom) = self.0?;
+        let slack = |value: f64| value.abs() * 4. * f64::EPSILON;
+        let x = (half[0] + margin) / zoom + slack(center.x);
+        let y = (half[1] + margin) / zoom + slack(center.y);
+        Some(Bounds2 {
+            min: Point2::new(center.x - x, center.y - y),
+            max: Point2::new(center.x + x, center.y + y),
+        })
     }
 
     /// Whether `bounds` meet the canvas grown by `margin` logical pixels. Objects without

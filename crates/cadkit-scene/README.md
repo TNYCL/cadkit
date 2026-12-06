@@ -9,7 +9,8 @@ WASM-compatible; it does not create a GPU device or open a window.
   coordinates relative to its center; every frame checks the f32 representation error
   against a screen-space budget and returns chunks that exceed it, curves the GPU does not
   represent and objects without bounds to the caller's CPU path. Selection and preview
-  overlays are cut out of the GPU ranges.
+  overlays are cut out of the GPU ranges. Each frame looks only at the chunks whose cells
+  can reach the canvas, so its cost follows what is on screen, not the size of the drawing.
 - `Mesh3d` / `MeshScene`: triangle meshes in f64 world coordinates, with
   `relative_positions` for an error-checked f64 to f32 conversion against a scene origin.
 

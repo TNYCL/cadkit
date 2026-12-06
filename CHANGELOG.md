@@ -6,6 +6,16 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `cadkit-scene`: `Plan2d::prepare`, `frame` and `near` visit only the chunks whose grid
+  cells can reach the canvas or area, using a per-group bound of how far chunks extend
+  beyond their cells, instead of every chunk of the store; after removals `prepare`
+  tightens only the chunks that lost objects. Results and drawing order are unchanged.
+- `cadkit-gpu`: `PlanRenderer` reuses the position buffers and bind groups of frames it no
+  longer keeps instead of creating them for every frame, and looks for idle chunk buffers
+  every 64 frames. Submit the paint of a prepared frame before preparing 16 newer ones.
+
 ## [0.5.5] - 2026-12-04
 
 ### Added
