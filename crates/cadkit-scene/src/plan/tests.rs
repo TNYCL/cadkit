@@ -314,6 +314,156 @@ fn frame_culls_chunks_hides_overlay_and_falls_back_beyond_precision_budget() {
     assert!(fallback.cpu.contains(&ObjectId(1)));
 }
 
+/// Deterministic pseudo-random numbers in `[0, 1)` for the index tests.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn range(&mut self, min: f64, max: f64) -> f64 {
+        min + (max - min) * self.next()
+    }
+}
+
+/// Small objects in three groups, some labelled or on the CPU path, and a few that span many
+/// chunk cells.
+fn spread_item(random: &mut Lcg, index: u64) -> PlanItem {
+    let (x, y) = (random.range(-300., 300.), random.range(-200., 200.));
+    let curves = match index % 5 {
+        0 => vec![line(
+            x,
+            y,
+            x + random.range(-4., 4.),
+            y + random.range(-4., 4.),
+        )],
+        1 => vec![rect(x, y, random.range(0.5, 6.), random.range(0.5, 6.))],
+        2 => vec![Curve::Circle(Circle {
+            center: Point2::new(x, y),
+            radius: random.range(0.2, 3.),
+        })],
+        3 if index % 45 == 3 => vec![line(x - 180., y, x + 180., y + 20.)],
+        _ => vec![rect(x, y, 2., 1.), line(x, y, x + 1., y + 3.)],
+    };
+    item((index % 3) as u32, curves)
+        .with_label(index.is_multiple_of(4))
+        .with_force_cpu(index.is_multiple_of(11))
+}
+
+/// Encoded draws without process-unique slots, plus the CPU and label sets.
+type FrameSummary = (
+    Vec<([f64; 2], f64, Vec<Range<u32>>, Vec<u8>)>,
+    BTreeSet<ObjectId>,
+    BTreeSet<ObjectId>,
+);
+
+fn frame_summary(frame: PlanFrame) -> FrameSummary {
+    let draws = frame
+        .draws
+        .into_iter()
+        .map(|draw| (draw.offset, draw.scale, draw.ranges, draw.bytes.to_vec()))
+        .collect();
+    (draws, frame.cpu, frame.labels)
+}
+
+/// Makes every query of `plan` visit all chunks of the shown groups, as before the index.
+fn scan_everything(plan: &mut Plan2d) {
+    plan.loose.clear();
+    for cells in plan.groups.values_mut() {
+        cells.spill = f64::INFINITY;
+    }
+}
+
+#[test]
+fn indexed_queries_match_a_scan_of_every_chunk() {
+    let mut random = Lcg(7);
+    let mut indexed = Plan2d::new(Plan2dOptions::new());
+    let mut scanned = Plan2d::new(Plan2dOptions::new());
+    let mut items = Vec::new();
+    for index in 0..600 {
+        items.push((ObjectId(index), spread_item(&mut random, index)));
+    }
+    let views = |random: &mut Lcg| {
+        let mut views: Vec<PlanView> = [0.02, 0.4, 3., 25., 400.]
+            .into_iter()
+            .map(|zoom| {
+                let center = Point2::new(random.range(-320., 320.), random.range(-220., 220.));
+                view(center, zoom)
+            })
+            .collect();
+        // Degenerate: no culling at all.
+        views.push(view(Point2::new(0., 0.), 0.));
+        views
+    };
+    for step in 0..5u64 {
+        if step == 0 {
+            for (id, item) in &items {
+                indexed.upsert(*id, item.clone());
+                scanned.upsert(*id, item.clone());
+            }
+        } else {
+            // Remove some objects (from step 3 on every long one) and move others.
+            for (id, item) in &items {
+                let long_gone = id.0 % 45 == 3 && step >= 3;
+                if long_gone || (id.0 + step) % 13 == 0 {
+                    assert_eq!(indexed.remove(*id), scanned.remove(*id));
+                } else if (id.0 + step) % 7 == 0 {
+                    let moved = spread_item(&mut random, id.0);
+                    indexed.upsert(*id, moved.clone());
+                    scanned.upsert(*id, moved);
+                } else if indexed.get(*id).is_none() && (id.0 + step) % 5 == 0 {
+                    indexed.upsert(*id, item.clone());
+                    scanned.upsert(*id, item.clone());
+                }
+            }
+        }
+        let overlay: BTreeSet<ObjectId> = (0..600).step_by(17).map(ObjectId).collect();
+        for camera in views(&mut random) {
+            for shown in [ALL, |g: GroupId| g != GroupId(1)] {
+                indexed.prepare(&camera, shown);
+                scan_everything(&mut scanned);
+                scanned.prepare(&camera, shown);
+                assert_eq!(
+                    frame_summary(indexed.frame(&camera, shown, &overlay, true)),
+                    frame_summary(scanned.frame(&camera, shown, &overlay, true)),
+                    "step {step}, view {camera:?}"
+                );
+            }
+        }
+        for _ in 0..20 {
+            let (x, y, r) = (
+                random.range(-350., 350.),
+                random.range(-250., 250.),
+                random.range(0.1, 60.),
+            );
+            let area = Bounds2 {
+                min: Point2::new(x - r, y - r),
+                max: Point2::new(x + r, y + r),
+            };
+            assert_eq!(
+                indexed.near(area, ALL),
+                scanned.near(area, ALL),
+                "step {step}"
+            );
+        }
+    }
+    // The long objects are gone, so the spill has been tightened back to small objects...
+    assert!(indexed.groups.values().all(|cells| cells.spill < 32.));
+    // ...and a small area visits a few chunks, not all of them.
+    let mut visited = 0;
+    let camera = view(Point2::new(10., 10.), 25.);
+    indexed.each_chunk(Cull::new(&camera).area(4.), ALL, |_, _| visited += 1);
+    assert!(
+        visited > 0 && visited * 4 < indexed.chunks.len(),
+        "{visited}"
+    );
+}
+
 #[test]
 fn removing_an_object_reencodes_its_chunk() {
     let mut plan = Plan2d::new(Plan2dOptions::new());

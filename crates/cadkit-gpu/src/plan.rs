@@ -8,10 +8,14 @@ use cadkit_scene::layout::INSTANCE_BYTES;
 
 /// A chunk buffer not drawn for this many prepared frames is released.
 const EVICT_FRAMES: u64 = 600;
+/// Prepared frames between two scans for idle chunk buffers; the scan visits every buffer.
+const EVICT_SCAN: u64 = 64;
 /// Per-chunk uniform: origin, scale, pixels per point and viewport as eight f32.
 const UNIFORM_BYTES: u64 = 32;
 /// Prepared frames kept per renderer; several canvases may share one renderer.
 const KEEP_PREPARED: u64 = 16;
+/// Position buffers of dropped frames kept for reuse.
+const KEEP_SPARE: usize = 4;
 
 /// Where a frame is drawn, in physical pixels of the render target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,8 +57,14 @@ struct GpuChunk {
     used: u64,
 }
 
-struct Prepared {
+/// Uniform buffer with the per-chunk positions of one frame, and its bind group.
+struct Positions {
+    buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+}
+
+struct Prepared {
+    positions: Positions,
     /// Chunk slot, dynamic uniform offset and instance ranges.
     draws: Vec<(u64, u32, Vec<Range<u32>>)>,
 }
@@ -70,6 +80,9 @@ pub struct PlanRenderer {
     chunks: HashMap<u64, GpuChunk>,
     frame: u64,
     prepared: HashMap<u64, Prepared>,
+    /// Position buffers of frames dropped from [`Self::prepared`], reused instead of
+    /// creating a buffer and a bind group for every frame.
+    spare: Vec<Positions>,
 }
 
 impl PlanRenderer {
@@ -156,6 +169,7 @@ impl PlanRenderer {
             chunks: HashMap::new(),
             frame: 0,
             prepared: HashMap::new(),
+            spare: Vec::new(),
         }
     }
 
@@ -163,6 +177,7 @@ impl PlanRenderer {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.prepared.clear();
+        self.spare.clear();
     }
 
     /// Number of chunk buffers currently held.
@@ -172,8 +187,9 @@ impl PlanRenderer {
 
     /// Uploads changed chunks and the per-chunk positions of `draws` and stores them under
     /// `id`, which [`Self::paint`] takes. Use a new, increasing `id` per painted canvas and
-    /// frame; the last 16 are kept. Chunk buffers not drawn for 600 prepared frames are
-    /// released.
+    /// frame; the last 16 are kept. The position buffers of older frames are rewritten for
+    /// new ones, so submit the paint of a prepared frame before preparing 16 newer ones.
+    /// Chunk buffers not drawn for about 600 prepared frames are released.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -245,15 +261,48 @@ impl PlanRenderer {
                 draw.ranges.clone(),
             ));
         }
-        self.chunks
-            .retain(|_, chunk| frame.saturating_sub(chunk.used) < EVICT_FRAMES);
+        if frame.is_multiple_of(EVICT_SCAN) {
+            self.chunks
+                .retain(|_, chunk| frame.saturating_sub(chunk.used) < EVICT_FRAMES);
+        }
+        let expired: Vec<u64> = self
+            .prepared
+            .keys()
+            .copied()
+            .filter(|other| id.saturating_sub(*other) >= KEEP_PREPARED)
+            .collect();
+        for other in expired {
+            if let Some(old) = self.prepared.remove(&other) {
+                self.spare.push(old.positions);
+            }
+        }
+        // A frame prepared again under the same id may still be recorded for submission;
+        // its buffer is dropped, not rewritten.
+        self.prepared.remove(&id);
+        let size = uniforms.len() as u64;
+        let positions = match self.spare.iter().position(|p| p.buffer.size() >= size) {
+            Some(index) => self.spare.swap_remove(index),
+            None => self.positions(device, draws.len().max(1).next_power_of_two()),
+        };
+        self.spare.truncate(KEEP_SPARE);
+        queue.write_buffer(&positions.buffer, 0, &uniforms);
+        self.prepared.insert(
+            id,
+            Prepared {
+                positions,
+                draws: prepared,
+            },
+        );
+    }
+
+    /// A position buffer for `count` chunks.
+    fn positions(&self, device: &wgpu::Device, count: usize) -> Positions {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cadkit plan chunk positions"),
-            size: uniforms.len() as u64,
+            size: (count as u64).saturating_mul(self.stride),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&buffer, 0, &uniforms);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cadkit plan chunk positions"),
             layout: &self.layout,
@@ -266,15 +315,7 @@ impl PlanRenderer {
                 }),
             }],
         });
-        self.prepared
-            .retain(|other, _| id.saturating_sub(*other) < KEEP_PREPARED);
-        self.prepared.insert(
-            id,
-            Prepared {
-                bind_group,
-                draws: prepared,
-            },
-        );
+        Positions { buffer, bind_group }
     }
 
     /// Records the draws prepared under `id`; nothing when there are none.
@@ -287,7 +328,7 @@ impl PlanRenderer {
             let Some(chunk) = self.chunks.get(slot) else {
                 continue;
             };
-            pass.set_bind_group(0, &prepared.bind_group, &[*offset]);
+            pass.set_bind_group(0, &prepared.positions.bind_group, &[*offset]);
             pass.set_vertex_buffer(0, chunk.buffer.slice(..));
             for range in ranges {
                 pass.draw(0..6, range.clone());

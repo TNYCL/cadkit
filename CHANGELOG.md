@@ -6,6 +6,18 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-06
+
+### Changed
+
+- `cadkit-scene`: `Plan2d::prepare`, `frame` and `near` visit only the chunks whose grid
+  cells can reach the canvas or area, using a per-group bound of how far chunks extend
+  beyond their cells, instead of every chunk of the store; after removals `prepare`
+  tightens only the chunks that lost objects. Results and drawing order are unchanged.
+- `cadkit-gpu`: `PlanRenderer` reuses the position buffers and bind groups of frames it no
+  longer keeps instead of creating them for every frame, and looks for idle chunk buffers
+  every 64 frames. Submit the paint of a prepared frame before preparing 16 newer ones.
+
 ## [0.5.5] - 2026-12-04
 
 ### Added
@@ -767,7 +779,8 @@ Fixed during development, before this first release:
 - No automatic TKGM/CityMax building inference or receiving-system acceptance.
 - DWG R13 (AC1012) is untested; entity coverage of all readers is still growing.
 
-[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/TNYCL/cadkit/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/TNYCL/cadkit/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/TNYCL/cadkit/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/TNYCL/cadkit/compare/v0.5.2...v0.5.3

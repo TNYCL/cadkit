@@ -61,6 +61,30 @@ fn draw_plan(
         view_formats: &[],
     });
     let mut renderer = PlanRenderer::new(device, format);
+    draw_with(
+        device,
+        queue,
+        &mut renderer,
+        1,
+        &texture,
+        plan,
+        view,
+        overlay,
+    )
+}
+
+/// Draws one frame of `plan` under `id` with an existing renderer.
+#[allow(clippy::too_many_arguments)]
+fn draw_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut PlanRenderer,
+    id: u64,
+    texture: &wgpu::Texture,
+    plan: &mut Plan2d,
+    view: &PlanView,
+    overlay: &BTreeSet<ObjectId>,
+) -> Vec<u8> {
     plan.prepare(view, |_| true);
     let frame = plan.frame(view, |_| true, overlay, true);
     assert!(
@@ -71,7 +95,7 @@ fn draw_plan(
     renderer.prepare(
         device,
         queue,
-        1,
+        id,
         &frame.draws,
         PlanTarget::new([0., 0., W as f32, H as f32], 1.),
     );
@@ -94,10 +118,10 @@ fn draw_plan(
             timestamp_writes: None,
             multiview_mask: None,
         });
-        renderer.paint(&mut pass, 1);
+        renderer.paint(&mut pass, id);
     }
     queue.submit([encoder.finish()]);
-    read(device, queue, &texture)
+    read(device, queue, texture)
 }
 
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
@@ -222,6 +246,64 @@ fn hairlines_fade_instead_of_thinning() {
     // A 0.5 px line through the middle of pixel row 49 covers it at about half opacity.
     let value = pixel(&image, 100, 49)[0];
     assert!((100..=155).contains(&value), "{value}");
+}
+
+#[test]
+fn one_renderer_follows_a_pan_over_many_frames() {
+    let Some((device, queue)) = gpu() else { return };
+    // Two vertical lines in different chunks, so each frame draws several chunks.
+    let mut plan = Plan2d::new(Plan2dOptions::new().with_chunk_size(4.));
+    let black = [0, 0, 0, 255];
+    for (id, x) in [(1, 0.), (2, 6.)] {
+        plan.upsert(
+            ObjectId(id),
+            PlanItem::new(GroupId(0), vec![line(x, -4., x, 4.)], black, 3.),
+        );
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut renderer = PlanRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    // More frames than the renderer keeps, so position buffers of dropped frames are reused.
+    for frame in 0..40u32 {
+        let center = f64::from(frame % 7) - 3.;
+        let view = PlanView::new(Point2::new(center, 0.), 10., [W as f64, H as f64], W as f64);
+        let image = draw_with(
+            &device,
+            &queue,
+            &mut renderer,
+            u64::from(frame) + 1,
+            &texture,
+            &mut plan,
+            &view,
+            &BTreeSet::new(),
+        );
+        // 10 px per unit with model x = center at pixel column 100.
+        let first = (100. - 10. * center) as u32;
+        assert_eq!(pixel(&image, first, 50), [0, 0, 0, 255], "frame {frame}");
+        assert_eq!(
+            pixel(&image, first + 60, 50),
+            [0, 0, 0, 255],
+            "frame {frame}"
+        );
+        assert_eq!(
+            pixel(&image, first + 5, 50),
+            [255, 255, 255, 255],
+            "frame {frame}"
+        );
+    }
+    assert_eq!(renderer.chunk_buffers(), 2);
 }
 
 fn quad(id: u64, z: f64, color: [u8; 4]) -> Mesh3d {
