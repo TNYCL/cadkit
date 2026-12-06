@@ -6,6 +6,20 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cadkit-scene`: `Plan2d::frame_styled` and `prepare_styled` take a `GroupStyle` per shown
+  group: a transform from the group's coordinates to the view and a color that replaces those
+  of its objects, changeable every frame without re-encoding chunks. Rotations, uniform scales
+  and translations are drawn on the GPU (`ChunkDraw::rotation`, `ChunkDraw::color`); other
+  transforms send the group to the CPU path, and a transform that is a similarity only up to
+  rounding is accepted within the screen error budget. Culling, label reports and the CPU path
+  follow each group's transform. `prepare` and `frame` are unchanged.
+- `cadkit-gpu`: `PlanRenderer` rotates instance positions, corner bisectors and arc angles
+  by `ChunkDraw::rotation` and applies `ChunkDraw::color`; an unrotated chunk without a
+  color is drawn with the same arithmetic as before. The per-chunk uniform grows from 32 to
+  64 bytes.
+
 ## [0.5.6] - 2026-12-06
 
 ### Changed

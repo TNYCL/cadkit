@@ -11,6 +11,10 @@
 //! keeps an upper bound of that reach, so [`Plan2d::prepare`], [`Plan2d::frame`] and
 //! [`Plan2d::near`] look only at the cells that can meet the canvas or area instead of every
 //! chunk of the store: panning a large plan costs what is on screen, not the whole drawing.
+//!
+//! [`Plan2d::frame_styled`] places every shown group with its own [`GroupStyle`]: a rotation,
+//! uniform scale and translation, and a color that replaces those of its objects. Chunks stay
+//! encoded in their group's coordinates, so moving or recoloring a group re-encodes nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -18,7 +22,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cadkit_geom::{Bounds2, Curve, GeometryTolerance, Point2};
+use cadkit_geom::{Bounds2, Curve, GeometryTolerance, Point2, Transform2};
 
 use crate::layout::{
     END_JOINT, INSTANCE_BYTES, KIND_ARC, START_JOINT, pack_direction, premultiply,
@@ -230,6 +234,54 @@ impl PlanView {
     }
 }
 
+/// How one shown group is drawn in a frame of [`Plan2d::frame_styled`]: where its model
+/// coordinates land in the view and which color it takes. Chunks stay encoded in the group's
+/// own coordinates, so a style can change every frame without re-encoding anything.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct GroupStyle {
+    /// Maps the group's model coordinates to those of the [`PlanView`]. Rotations, uniform
+    /// scales and translations are drawn on the GPU. A group whose transform is not such a
+    /// similarity within [`Plan2dOptions::screen_error_budget_px`] (a mirror, a shear, an
+    /// unequal scale) is culled through the inverse transform and returned to the CPU path,
+    /// where the caller applies the transform. Default: identity.
+    pub transform: Transform2,
+    /// Unmultiplied sRGBA color that replaces the color of every object of the group on the
+    /// GPU, for example to tell groups apart; the caller draws the group's CPU objects in the
+    /// same color. Default: `None`, the objects keep their colors.
+    pub color: Option<[u8; 4]>,
+}
+
+impl Default for GroupStyle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GroupStyle {
+    /// The identity transform; objects keep their colors.
+    pub const fn new() -> Self {
+        Self {
+            transform: Transform2::identity(),
+            color: None,
+        }
+    }
+
+    /// Sets [`Self::transform`].
+    #[must_use]
+    pub fn with_transform(mut self, transform: Transform2) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    /// Sets [`Self::color`].
+    #[must_use]
+    pub fn with_color(mut self, color: Option<[u8; 4]>) -> Self {
+        self.color = color;
+        self
+    }
+}
+
 /// One chunk to draw on the GPU this frame.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -242,8 +294,15 @@ pub struct ChunkDraw {
     pub bytes: Arc<[u8]>,
     /// Chunk origin relative to the canvas center, in physical pixels, y down.
     pub offset: [f64; 2],
-    /// Physical pixels per model unit.
+    /// Physical pixels per model unit of the chunk's group.
     pub scale: f64,
+    /// Rotation of the group's axes in the view, `[cos, sin]` counter-clockwise with y up;
+    /// `[1, 0]` for a group that is not rotated. Instance positions, corner bisectors and arc
+    /// angles are rotated by it before [`Self::scale`] applies.
+    pub rotation: [f64; 2],
+    /// Premultiplied sRGBA color that replaces the color of every instance
+    /// ([`GroupStyle::color`]); `None` keeps the encoded colors.
+    pub color: Option<[u8; 4]>,
     /// Instance ranges to draw; objects in the frame's overlay are cut out.
     pub ranges: Vec<Range<u32>>,
 }
@@ -255,8 +314,8 @@ pub struct PlanFrame {
     /// Chunks for the GPU, in drawing order.
     pub draws: Vec<ChunkDraw>,
     /// Objects the caller draws completely on the CPU: unbounded objects, curves the GPU does
-    /// not represent, chunks over the error budget or without prepared instances, and visible
-    /// overlay objects.
+    /// not represent, chunks over the error budget or without prepared instances, groups whose
+    /// [`GroupStyle::transform`] the GPU does not draw, and visible overlay objects.
     pub cpu: BTreeSet<ObjectId>,
     /// Labelled objects within the label margin whose strokes are on the GPU or off-canvas;
     /// the caller draws only their labels. Disjoint from [`Self::cpu`].
@@ -461,7 +520,7 @@ impl Plan2d {
     }
 
     /// Objects whose bounds may intersect `area` in a shown group, in id order, plus every
-    /// object without bounds.
+    /// object without bounds. `area` is in model coordinates, without any [`GroupStyle`].
     pub fn near(&self, area: Bounds2, group_shown: impl Fn(GroupId) -> bool) -> BTreeSet<ObjectId> {
         let hit = |bounds: Option<Bounds2>| {
             bounds.is_none_or(|b| {
@@ -481,17 +540,20 @@ impl Plan2d {
                     .is_some_and(|e| group_shown(e.item.group))
             })
             .collect();
-        self.each_chunk(Some(area), &group_shown, |_, chunk| {
-            if hit(chunk.bounds) {
-                result.extend(
-                    chunk
-                        .ids
-                        .iter()
-                        .copied()
-                        .filter(|id| self.entries.get(id).is_some_and(|e| hit(e.item.bounds))),
-                );
-            }
-        });
+        self.each_chunk(
+            |group| group_shown(group).then_some(((), Some(area))),
+            |(), _, chunk| {
+                if hit(chunk.bounds) {
+                    result.extend(
+                        chunk
+                            .ids
+                            .iter()
+                            .copied()
+                            .filter(|id| self.entries.get(id).is_some_and(|e| hit(e.item.bounds))),
+                    );
+                }
+            },
+        );
         result
     }
 
@@ -499,6 +561,16 @@ impl Plan2d {
     /// visible in `view`. Call it before [`Self::frame`]; a chunk without instances is
     /// returned to the CPU path.
     pub fn prepare(&mut self, view: &PlanView, group_shown: impl Fn(GroupId) -> bool) {
+        self.prepare_styled(view, |group| group_shown(group).then(GroupStyle::new));
+    }
+
+    /// [`Self::prepare`] for [`Self::frame_styled`]: `style` returns the style of a shown
+    /// group and `None` for a hidden one.
+    pub fn prepare_styled(
+        &mut self,
+        view: &PlanView,
+        style: impl Fn(GroupId) -> Option<GroupStyle>,
+    ) {
         let entries = &self.entries;
         for key in std::mem::take(&mut self.stale) {
             if let Some(chunk) = self.chunks.get_mut(&key) {
@@ -520,14 +592,24 @@ impl Plan2d {
                 cells.spill = spill;
             }
         }
-        let cull = Cull::new(view);
         let margin = self.options.stroke_margin_px;
+        let tolerance = self.options.tolerance;
         let mut missing = Vec::new();
-        self.each_chunk(cull.area(margin), group_shown, |key, chunk| {
-            if chunk.instances.is_none() && cull.intersects(chunk.bounds, margin) {
-                missing.push(*key);
-            }
-        });
+        self.each_chunk(
+            |group| {
+                let transform = style(group)?.transform;
+                // A group the GPU does not draw needs no instances.
+                Similarity::of(transform)?;
+                let cull = Cull::placed(view, transform, &tolerance);
+                let area = cull.area(margin);
+                Some((cull, area))
+            },
+            |cull, key, chunk| {
+                if chunk.instances.is_none() && cull.intersects(chunk.bounds, margin) {
+                    missing.push(*key);
+                }
+            },
+        );
         for key in missing {
             if let Some(chunk) = self.chunks.get_mut(&key) {
                 chunk.instances = Some(Arc::new(encode_chunk(&self.entries, chunk)));
@@ -546,74 +628,103 @@ impl Plan2d {
         overlay: &BTreeSet<ObjectId>,
         gpu: bool,
     ) -> PlanFrame {
-        let cull = Cull::new(view);
+        self.frame_styled(
+            view,
+            |group| group_shown(group).then(GroupStyle::new),
+            overlay,
+            gpu,
+        )
+    }
+
+    /// [`Self::frame`] with a [`GroupStyle`] per shown group: `style` returns it, or `None`
+    /// for a hidden group. Culling, label reports and the precision budget follow each group's
+    /// transform, also for the CPU path; [`PlanFrame::cpu`] and [`PlanFrame::labels`] stay in
+    /// object ids, so the caller applies the group's transform and color when it draws them.
+    pub fn frame_styled(
+        &self,
+        view: &PlanView,
+        style: impl Fn(GroupId) -> Option<GroupStyle>,
+        overlay: &BTreeSet<ObjectId>,
+        gpu: bool,
+    ) -> PlanFrame {
         let label_margin = self.options.label_margin_px;
         let stroke_margin = self.options.stroke_margin_px;
+        let tolerance = self.options.tolerance;
         let mut hidden: HashMap<ChunkKey, Vec<ObjectId>> = HashMap::new();
         for id in overlay {
             if let Some(key) = self.entries.get(id).and_then(|entry| entry.chunk) {
                 hidden.entry(key).or_default().push(*id);
             }
         }
-        let visible = |id: &ObjectId| {
-            cull.intersects(
-                self.entries.get(id).and_then(|e| e.item.bounds),
-                label_margin,
-            )
-        };
         let mut plan = PlanFrame::default();
-        self.each_chunk(cull.area(label_margin), &group_shown, |key, chunk| {
-            if !cull.intersects(chunk.bounds, label_margin) {
-                return;
-            }
-            let hidden = hidden.get(key);
-            if !cull.intersects(chunk.bounds, stroke_margin) {
-                // Strokes are off-canvas; only labels that reach in are drawn.
-                plan.labels.extend(
-                    chunk
-                        .labelled
-                        .iter()
-                        .chain(hidden.into_iter().flatten())
+        self.each_chunk(
+            |group| {
+                let placed = Placed::new(view, style(group)?, &tolerance);
+                let area = placed.cull.area(label_margin);
+                Some((placed, area))
+            },
+            |placed, key, chunk| {
+                let cull = &placed.cull;
+                let visible = |id: &ObjectId| {
+                    cull.intersects(
+                        self.entries.get(id).and_then(|e| e.item.bounds),
+                        label_margin,
+                    )
+                };
+                if !cull.intersects(chunk.bounds, label_margin) {
+                    return;
+                }
+                let hidden = hidden.get(key);
+                if !cull.intersects(chunk.bounds, stroke_margin) {
+                    // Strokes are off-canvas; only labels that reach in are drawn.
+                    plan.labels.extend(
+                        chunk
+                            .labelled
+                            .iter()
+                            .chain(hidden.into_iter().flatten())
+                            .copied()
+                            .filter(|id| visible(id)),
+                    );
+                    return;
+                }
+                let draw = match (&chunk.instances, gpu) {
+                    (Some(instances), true) => chunk_draw(
+                        chunk,
+                        instances,
+                        view,
+                        placed,
+                        self.options.screen_error_budget_px,
+                        hidden,
+                    ),
+                    _ => None,
+                };
+                match draw {
+                    Some(draw) => {
+                        plan.draws.extend(draw);
+                        plan.labels
+                            .extend(chunk.labelled.iter().copied().filter(|id| visible(id)));
+                        plan.cpu.extend(chunk.cpu.iter().copied());
+                    }
+                    // No GPU this frame, no instances yet, over the error budget, or a
+                    // transform the GPU does not draw.
+                    None => {
+                        plan.cpu
+                            .extend(chunk.ids.iter().copied().filter(|id| visible(id)));
+                    }
+                }
+                plan.cpu.extend(
+                    hidden
+                        .into_iter()
+                        .flatten()
                         .copied()
                         .filter(|id| visible(id)),
                 );
-                return;
-            }
-            let draw = match (&chunk.instances, gpu) {
-                (Some(instances), true) => chunk_draw(
-                    chunk,
-                    instances,
-                    view,
-                    self.options.screen_error_budget_px,
-                    hidden,
-                ),
-                _ => None,
-            };
-            match draw {
-                Some(draw) => {
-                    plan.draws.extend(draw);
-                    plan.labels
-                        .extend(chunk.labelled.iter().copied().filter(|id| visible(id)));
-                    plan.cpu.extend(chunk.cpu.iter().copied());
-                }
-                // No GPU this frame, no instances yet, or over the error budget.
-                None => {
-                    plan.cpu
-                        .extend(chunk.ids.iter().copied().filter(|id| visible(id)));
-                }
-            }
-            plan.cpu.extend(
-                hidden
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|id| visible(id)),
-            );
-        });
+            },
+        );
         plan.cpu.extend(self.always.iter().copied().filter(|id| {
             self.entries
                 .get(id)
-                .is_some_and(|e| group_shown(e.item.group))
+                .is_some_and(|e| style(e.item.group).is_some())
         }));
         for id in &plan.cpu {
             plan.labels.remove(id);
@@ -622,20 +733,21 @@ impl Plan2d {
     }
 
     /// Calls `visit` in drawing order for the chunks of shown groups whose grid cells, grown
-    /// by the group's spill, can meet `area`: a superset of the chunks whose bounds meet it,
-    /// which callers still test. `None` visits every chunk of the shown groups.
-    fn each_chunk(
+    /// by the group's spill, can meet the group's area: a superset of the chunks whose bounds
+    /// meet it, which callers still test. `group` returns `None` for a hidden group, or the
+    /// caller's data for the group and its area in the group's coordinates (`None`: every
+    /// chunk of the group); it is called once per group.
+    fn each_chunk<G>(
         &self,
-        area: Option<Bounds2>,
-        group_shown: impl Fn(GroupId) -> bool,
-        mut visit: impl FnMut(&ChunkKey, &Chunk),
+        mut group: impl FnMut(GroupId) -> Option<(G, Option<Bounds2>)>,
+        mut visit: impl FnMut(&G, &ChunkKey, &Chunk),
     ) {
         let size = self.options.chunk_size;
-        for (&group, cells) in &self.groups {
-            if !group_shown(group) {
+        for (&id, cells) in &self.groups {
+            let Some((data, area)) = group(id) else {
                 continue;
-            }
-            let key = |x, y| ChunkKey { group, x, y };
+            };
+            let key = |x, y| ChunkKey { group: id, x, y };
             match area.and_then(|area| cell_span(area, cells.spill, size)) {
                 // One range lookup per column; a scan of the group is cheaper once there
                 // are more columns than chunks (zoomed far out).
@@ -647,13 +759,13 @@ impl Plan2d {
                             .chunks
                             .range(key(x, *rows.start())..=key(x, *rows.end()))
                         {
-                            visit(key, chunk);
+                            visit(&data, key, chunk);
                         }
                     }
                 }
                 _ => {
-                    for (key, chunk) in self.chunks.range(group_keys(group)) {
-                        visit(key, chunk);
+                    for (key, chunk) in self.chunks.range(group_keys(id)) {
+                        visit(&data, key, chunk);
                     }
                 }
             }
@@ -709,8 +821,86 @@ fn cell_span(
     (!columns.is_empty() && !rows.is_empty()).then_some((columns, rows))
 }
 
-/// Visible model rectangle of a view; no culling when the view is degenerate.
-struct Cull(Option<(Point2, [f64; 2], f64)>);
+/// A shown group in one frame of [`Plan2d::frame_styled`].
+struct Placed {
+    /// The view in the group's coordinates.
+    cull: Cull,
+    transform: Transform2,
+    /// The transform's linear part as a similarity; `None` draws the group on the CPU path.
+    similarity: Option<Similarity>,
+    /// Premultiplied [`GroupStyle::color`].
+    color: Option<[u8; 4]>,
+}
+
+impl Placed {
+    fn new(view: &PlanView, style: GroupStyle, tolerance: &GeometryTolerance) -> Self {
+        Self {
+            cull: Cull::placed(view, style.transform, tolerance),
+            transform: style.transform,
+            similarity: Similarity::of(style.transform),
+            color: style.color.map(premultiply),
+        }
+    }
+}
+
+/// The rotation and uniform scale nearest to the linear part of a transform, and how far the
+/// transform is from them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Similarity {
+    scale: f64,
+    /// `[cos, sin]` of the rotation.
+    rotation: [f64; 2],
+    /// Largest per-axis displacement, per unit of max-norm distance, between the linear part
+    /// and the similarity; zero for an exact similarity.
+    residual: f64,
+}
+
+impl Similarity {
+    /// `None` when the linear part has no rotation and scale part (a mirror or a projection)
+    /// or is not finite. An untransformed group gets exactly `scale` 1, `rotation` `[1, 0]` and
+    /// `residual` 0, so its arithmetic is unchanged.
+    fn of(transform: Transform2) -> Option<Self> {
+        let Transform2 {
+            m11, m12, m21, m22, ..
+        } = transform;
+        if [m11, m12, m21, m22] == [1., 0., 0., 1.] {
+            return Some(Self {
+                scale: 1.,
+                rotation: [1., 0.],
+                residual: 0.,
+            });
+        }
+        // m = s·[[cos, -sin], [sin, cos]] + N with N symmetric and trace-free.
+        let cos = (m11 + m22) / 2.;
+        let sin = (m21 - m12) / 2.;
+        let scale = cos.hypot(sin);
+        let residual = ((m11 - m22).abs() + (m12 + m21).abs()) / 2.;
+        (scale.is_finite() && scale > 0. && residual.is_finite()).then(|| Self {
+            scale,
+            rotation: [cos / scale, sin / scale],
+            residual,
+        })
+    }
+}
+
+/// Visible rectangle of a view in the coordinates of one group; no culling when the view or
+/// the group's transform is degenerate.
+struct Cull(Option<CullArea>);
+
+#[derive(Debug, Clone, Copy)]
+struct CullArea {
+    /// View center in group coordinates.
+    center: Point2,
+    /// Half the canvas in logical pixels, plus one pixel of slack.
+    half: [f64; 2],
+    /// Logical pixels per view unit.
+    zoom: f64,
+    /// Absolute inverse linear part of the group's transform, row-major: group units along x
+    /// and y per view unit along x and y. `None` for an untransformed group.
+    reach: Option<[f64; 4]>,
+    /// Rounding slack of `center` per axis, in group units.
+    slack: [f64; 2],
+}
 
 impl Cull {
     fn new(view: &PlanView) -> Self {
@@ -720,62 +910,125 @@ impl Cull {
             && view.zoom.is_finite()
             && view.zoom > 0.
             && half.iter().all(|h| h.is_finite() && *h > 0.);
-        // The canvas center need not lie on the pixel grid; keep one pixel of slack.
-        Self(valid.then_some((view.center, [half[0] + 1., half[1] + 1.], view.zoom)))
+        // Rounding of far coordinates: two ulps of slack.
+        let slack = |value: f64| value.abs() * 4. * f64::EPSILON;
+        Self(valid.then_some(CullArea {
+            center: view.center,
+            // The canvas center need not lie on the pixel grid; keep one pixel of slack.
+            half: [half[0] + 1., half[1] + 1.],
+            zoom: view.zoom,
+            reach: None,
+            slack: [slack(view.center.x), slack(view.center.y)],
+        }))
     }
 
-    /// The canvas grown by `margin` logical pixels as a model rectangle, at least as large
-    /// as the one [`Self::intersects`] tests; `None` when the view is degenerate.
+    /// The view in the coordinates of a group drawn through `transform`: the axis-aligned box
+    /// around the inverse image of the canvas. No culling when `transform` has no inverse.
+    fn placed(view: &PlanView, transform: Transform2, tolerance: &GeometryTolerance) -> Self {
+        if transform == Transform2::identity() {
+            return Self::new(view);
+        }
+        let (Some(area), Ok(inverse)) = (Self::new(view).0, transform.inverse(tolerance)) else {
+            return Self(None);
+        };
+        let center = inverse.apply_point(area.center);
+        if !(center.x.is_finite() && center.y.is_finite()) {
+            return Self(None);
+        }
+        // Rounding of the inverse and of the mapped center: a few ulps of every term.
+        let slack = |a: f64, b: f64, t: f64, mapped: f64| {
+            ((a * area.center.x).abs() + (b * area.center.y).abs() + t.abs() + mapped.abs())
+                * 8.
+                * f64::EPSILON
+        };
+        Self(Some(CullArea {
+            center,
+            reach: Some([
+                inverse.m11.abs(),
+                inverse.m12.abs(),
+                inverse.m21.abs(),
+                inverse.m22.abs(),
+            ]),
+            slack: [
+                slack(inverse.m11, inverse.m12, inverse.tx, center.x),
+                slack(inverse.m21, inverse.m22, inverse.ty, center.y),
+            ],
+            ..area
+        }))
+    }
+
+    /// The canvas grown by `margin` logical pixels as a rectangle in group coordinates, at
+    /// least as large as the one [`Self::intersects`] tests; `None` when the view is
+    /// degenerate.
     fn area(&self, margin: f64) -> Option<Bounds2> {
-        let (center, half, zoom) = self.0?;
-        let slack = |value: f64| value.abs() * 4. * f64::EPSILON;
-        let x = (half[0] + margin) / zoom + slack(center.x);
-        let y = (half[1] + margin) / zoom + slack(center.y);
+        let area = self.0?;
+        let [x, y] = area.extent(margin);
+        let (x, y) = (x + area.slack[0], y + area.slack[1]);
         Some(Bounds2 {
-            min: Point2::new(center.x - x, center.y - y),
-            max: Point2::new(center.x + x, center.y + y),
+            min: Point2::new(area.center.x - x, area.center.y - y),
+            max: Point2::new(area.center.x + x, area.center.y + y),
         })
     }
 
     /// Whether `bounds` meet the canvas grown by `margin` logical pixels. Objects without
     /// bounds always do.
     fn intersects(&self, bounds: Option<Bounds2>, margin: f64) -> bool {
-        let (Some((center, half, zoom)), Some(bounds)) = (self.0, bounds) else {
+        let (Some(area), Some(bounds)) = (self.0, bounds) else {
             return true;
         };
-        let reach = |half: f64| (half + margin) / zoom;
-        let (x, y) = (reach(half[0]), reach(half[1]));
-        // Rounding of far coordinates: two ulps of slack.
-        let slack = |value: f64| value.abs() * 4. * f64::EPSILON;
-        !(bounds.max.x < center.x - x - slack(center.x)
-            || bounds.min.x > center.x + x + slack(center.x)
-            || bounds.max.y < center.y - y - slack(center.y)
-            || bounds.min.y > center.y + y + slack(center.y))
+        let [x, y] = area.extent(margin);
+        let (center, slack) = (area.center, area.slack);
+        !(bounds.max.x < center.x - x - slack[0]
+            || bounds.min.x > center.x + x + slack[0]
+            || bounds.max.y < center.y - y - slack[1]
+            || bounds.min.y > center.y + y + slack[1])
     }
 }
 
-/// GPU draw of a chunk: `None` when the f32 error exceeds the budget (CPU path),
-/// `Some(None)` when nothing is left to draw.
+impl CullArea {
+    /// Half extents of the canvas grown by `margin` logical pixels, in group units.
+    fn extent(&self, margin: f64) -> [f64; 2] {
+        let view = [
+            (self.half[0] + margin) / self.zoom,
+            (self.half[1] + margin) / self.zoom,
+        ];
+        match self.reach {
+            None => view,
+            Some([a, b, c, d]) => [a * view[0] + b * view[1], c * view[0] + d * view[1]],
+        }
+    }
+}
+
+/// GPU draw of a chunk: `None` when the group's transform is not drawn on the GPU or the
+/// f32 error exceeds the budget (CPU path), `Some(None)` when nothing is left to draw.
 fn chunk_draw(
     chunk: &Chunk,
     instances: &Arc<Instances>,
     view: &PlanView,
+    placed: &Placed,
     budget_px: f64,
     hidden: Option<&Vec<ObjectId>>,
 ) -> Option<Option<ChunkDraw>> {
+    let similarity = placed.similarity?;
     let ppp = view.pixels_per_point;
-    let scale = view.zoom * ppp;
+    // Physical pixels per view unit and per group unit.
+    let pixels = view.zoom * ppp;
+    let scale = pixels * similarity.scale;
+    let origin = placed.transform.apply_point(chunk.origin);
     let offset = [
-        (chunk.origin.x - view.center.x) * scale,
-        (view.center.y - chunk.origin.y) * scale,
+        (origin.x - view.center.x) * pixels,
+        (view.center.y - origin.y) * pixels,
     ];
-    // First-order rounding bound of the f32 local coordinate, the scale product, the chunk
-    // offset and the addition of the window position; must stay within the budget.
+    // First-order rounding bound of the f32 local coordinate, the rotation, the scale
+    // product, the chunk offset and the addition of the window position, plus how far the
+    // drawn similarity is from the group's transform; must stay within the budget.
     let frame = view.window_extent_px * ppp;
-    let bound = (8. * instances.extent * scale
+    let [cos, sin] = similarity.rotation;
+    let bound = (8. * instances.extent * scale * (cos.abs() + sin.abs())
         + 2. * (offset[0].abs().max(offset[1].abs()) + frame)
         + 2. * frame)
-        * 2f64.powi(-23);
+        * 2f64.powi(-23)
+        + similarity.residual * instances.extent * pixels;
     if !bound.is_finite() || !offset.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -808,6 +1061,8 @@ fn chunk_draw(
         bytes: instances.bytes.clone(),
         offset,
         scale,
+        rotation: similarity.rotation,
+        color: placed.color,
         ranges,
     }))
 }

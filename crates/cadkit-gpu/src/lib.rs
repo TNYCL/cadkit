@@ -2,8 +2,9 @@
 //!
 //! - [`PlanRenderer`] draws the chunks of a [`cadkit_scene::PlanFrame`]: analytic lines and
 //!   arcs with mitred polyline corners and one-pixel antialiasing, blended premultiplied.
-//!   Chunk buffers are uploaded once per content generation; moving the camera only rewrites
-//!   32 bytes per chunk.
+//!   Chunk buffers are uploaded once per content generation; moving the camera or placing,
+//!   rotating and recoloring a group ([`cadkit_scene::GroupStyle`]) only rewrites 64 bytes per
+//!   chunk.
 //! - [`MeshRenderer`] draws a [`cadkit_scene::MeshScene`] with an [`OrbitCamera`], depth
 //!   testing and flat lighting, with incremental mesh and camera updates.
 //! - [`render_texture`], [`render_offscreen`] and [`RenderTargetCache`] render meshes into

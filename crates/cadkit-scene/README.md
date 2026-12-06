@@ -11,6 +11,8 @@ WASM-compatible; it does not create a GPU device or open a window.
   represent and objects without bounds to the caller's CPU path. Selection and preview
   overlays are cut out of the GPU ranges. Each frame looks only at the chunks whose cells
   can reach the canvas, so its cost follows what is on screen, not the size of the drawing.
+  A `GroupStyle` per frame places a group by a rotation, uniform scale and translation and
+  can give it one color, without re-encoding; other transforms go to the CPU path.
 - `Mesh3d` / `MeshScene`: triangle meshes in f64 world coordinates, with
   `relative_positions` for an error-checked f64 to f32 conversion against a scene origin.
 

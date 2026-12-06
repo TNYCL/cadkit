@@ -5,13 +5,16 @@
 
 use std::collections::BTreeSet;
 
-use cadkit_geom::{Arc, Circle, Curve, LineSegment, Point2};
+use cadkit_geom::{
+    Arc, Circle, Curve, GeometryTolerance, LineSegment, Point2, Polyline, Transform2,
+};
 use cadkit_gpu::{
     GpuError, MeshRenderer, OrbitCamera, PlanRenderer, PlanTarget, block_on, render_offscreen_with,
     wgpu,
 };
 use cadkit_scene::{
-    GroupId, Mesh3d, MeshScene, ObjectId, Plan2d, Plan2dOptions, PlanItem, PlanView,
+    ChunkDraw, GroupId, GroupStyle, Mesh3d, MeshScene, ObjectId, Plan2d, Plan2dOptions, PlanItem,
+    PlanView,
 };
 
 const W: u32 = 200;
@@ -92,11 +95,23 @@ fn draw_with(
         "unexpected CPU objects {:?}",
         frame.cpu
     );
+    paint(device, queue, renderer, id, texture, &frame.draws)
+}
+
+/// Paints `draws` under `id` into `texture`, cleared to white, and reads it back.
+fn paint(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut PlanRenderer,
+    id: u64,
+    texture: &wgpu::Texture,
+    draws: &[ChunkDraw],
+) -> Vec<u8> {
     renderer.prepare(
         device,
         queue,
         id,
-        &frame.draws,
+        draws,
         PlanTarget::new([0., 0., W as f32, H as f32], 1.),
     );
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -304,6 +319,165 @@ fn one_renderer_follows_a_pan_over_many_frames() {
         );
     }
     assert_eq!(renderer.chunk_buffers(), 2);
+}
+
+fn target(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Draws `plan` with a style per group; every object must be on the GPU.
+fn draw_styled(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    plan: &mut Plan2d,
+    view: &PlanView,
+    style: impl Fn(GroupId) -> Option<GroupStyle> + Copy,
+) -> Vec<u8> {
+    plan.prepare_styled(view, style);
+    let frame = plan.frame_styled(view, style, &BTreeSet::new(), true);
+    assert!(
+        frame.cpu.is_empty(),
+        "unexpected CPU objects {:?}",
+        frame.cpu
+    );
+    let mut renderer = PlanRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    paint(
+        device,
+        queue,
+        &mut renderer,
+        1,
+        &target(device),
+        &frame.draws,
+    )
+}
+
+/// Largest difference of any channel between two images of the same size.
+fn max_difference(first: &[u8], second: &[u8]) -> u8 {
+    first
+        .iter()
+        .zip(second)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Strokes with corners, arc pieces and full circles around the origin, within 2.5 units.
+fn shapes() -> Vec<(ObjectId, Vec<Curve>, [u8; 4])> {
+    let point = Point2::new;
+    vec![
+        (
+            ObjectId(1),
+            vec![Curve::Polyline(Polyline {
+                points: vec![
+                    point(-2.5, -1.5),
+                    point(1., -1.5),
+                    point(1., 0.5),
+                    point(-2.5, 0.5),
+                ],
+                closed: true,
+            })],
+            [0, 0, 0, 255],
+        ),
+        (
+            ObjectId(2),
+            vec![Curve::Polyline(Polyline {
+                points: vec![point(-2., 2.), point(0., 1.), point(2.4, 2.)],
+                closed: false,
+            })],
+            [0, 120, 0, 255],
+        ),
+        (
+            ObjectId(3),
+            vec![Curve::Arc(Arc {
+                center: point(1.5, -0.5),
+                radius: 1.,
+                start_angle: -0.4,
+                sweep_angle: 2.6,
+            })],
+            [0, 0, 255, 128],
+        ),
+        (
+            ObjectId(4),
+            vec![Curve::Circle(Circle {
+                center: point(-1.2, -0.4),
+                radius: 0.7,
+            })],
+            [255, 0, 0, 255],
+        ),
+        (
+            ObjectId(5),
+            vec![line(-2.5, -2.2, 2.5, -1.9)],
+            [90, 60, 30, 255],
+        ),
+    ]
+}
+
+#[test]
+fn placed_groups_draw_like_transformed_geometry() {
+    let Some((device, queue)) = gpu() else { return };
+    // Turned, enlarged and moved; the result stays within the 20 x 10 unit canvas.
+    let placement = Transform2::rotation(0.7)
+        .then(Transform2::scale(1.5, 1.5))
+        .then(Transform2::translation(2., 0.2));
+    let tolerance = GeometryTolerance::default();
+    let mut placed = Plan2d::new(Plan2dOptions::new());
+    let mut moved = Plan2d::new(Plan2dOptions::new());
+    for (id, curves, color) in shapes() {
+        let transformed = curves
+            .iter()
+            .map(|curve| curve.transformed(placement, &tolerance).unwrap())
+            .collect();
+        placed.upsert(id, PlanItem::new(GroupId(0), curves, color, 2.));
+        moved.upsert(id, PlanItem::new(GroupId(0), transformed, color, 2.));
+    }
+    let view = PlanView::new(Point2::new(0., 0.), 10., [W as f64, H as f64], W as f64);
+    let style = |_| Some(GroupStyle::new().with_transform(placement));
+    let drawn = draw_styled(&device, &queue, &mut placed, &view, style);
+    let expected = draw_styled(&device, &queue, &mut moved, &view, |_| {
+        Some(GroupStyle::new())
+    });
+    let inked = expected
+        .chunks(4)
+        .filter(|p| p[0] < 200 || p[1] < 200 || p[2] < 200);
+    assert!(inked.count() > 500, "the shapes are on the canvas");
+    let difference = max_difference(&drawn, &expected);
+    assert!(
+        difference <= 3,
+        "placed and transformed strokes differ by {difference}"
+    );
+}
+
+#[test]
+fn group_color_replaces_object_colors() {
+    let Some((device, queue)) = gpu() else { return };
+    let view = PlanView::new(Point2::new(0., 0.), 10., [W as f64, H as f64], W as f64);
+    for color in [[200, 30, 0, 255], [0, 0, 255, 128]] {
+        let mut recolored = Plan2d::new(Plan2dOptions::new());
+        let mut painted = Plan2d::new(Plan2dOptions::new());
+        for (id, curves, own) in shapes() {
+            recolored.upsert(id, PlanItem::new(GroupId(0), curves.clone(), own, 2.));
+            painted.upsert(id, PlanItem::new(GroupId(0), curves, color, 2.));
+        }
+        let style = |_| Some(GroupStyle::new().with_color(Some(color)));
+        let drawn = draw_styled(&device, &queue, &mut recolored, &view, style);
+        let expected = draw_styled(&device, &queue, &mut painted, &view, |_| {
+            Some(GroupStyle::new())
+        });
+        assert_eq!(max_difference(&drawn, &expected), 0, "{color:?}");
+    }
 }
 
 fn quad(id: u64, z: f64, color: [u8; 4]) -> Mesh3d {

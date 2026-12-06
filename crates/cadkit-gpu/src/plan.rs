@@ -10,8 +10,9 @@ use cadkit_scene::layout::INSTANCE_BYTES;
 const EVICT_FRAMES: u64 = 600;
 /// Prepared frames between two scans for idle chunk buffers; the scan visits every buffer.
 const EVICT_SCAN: u64 = 64;
-/// Per-chunk uniform: origin, scale, pixels per point and viewport as eight f32.
-const UNIFORM_BYTES: u64 = 32;
+/// Per-chunk uniform as sixteen f32: origin, scale, pixels per point, viewport, rotation,
+/// recolor flag, padding and the premultiplied replacement color (`plan.wgsl` `Chunk`).
+const UNIFORM_BYTES: u64 = 64;
 /// Prepared frames kept per renderer; several canvases may share one renderer.
 const KEEP_PREPARED: u64 = 16;
 /// Position buffers of dropped frames kept for reuse.
@@ -239,6 +240,11 @@ impl PlanRenderer {
                 chunk.used = frame;
             }
             let [left, top, width, height] = target.viewport_px;
+            let [cos, sin] = draw.rotation;
+            let (recolor, [red, green, blue, alpha]) = match draw.color {
+                Some(color) => (1., color.map(|value| f32::from(value) / 255.)),
+                None => (0., [0.; 4]),
+            };
             let values = [
                 (draw.offset[0] + target.center_px[0]) as f32,
                 (draw.offset[1] + target.center_px[1]) as f32,
@@ -248,9 +254,18 @@ impl PlanRenderer {
                 top,
                 width,
                 height,
+                cos as f32,
+                sin as f32,
+                recolor,
+                0.,
+                red,
+                green,
+                blue,
+                alpha,
             ];
             let base = index.saturating_mul(stride);
-            if let Some(slot) = uniforms.get_mut(base..base.saturating_add(32)) {
+            if let Some(slot) = uniforms.get_mut(base..base.saturating_add(UNIFORM_BYTES as usize))
+            {
                 for (bytes, value) in slot.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                     *bytes = value.to_le_bytes();
                 }

@@ -356,17 +356,31 @@ fn spread_item(random: &mut Lcg, index: u64) -> PlanItem {
 }
 
 /// Encoded draws without process-unique slots, plus the CPU and label sets.
-type FrameSummary = (
-    Vec<([f64; 2], f64, Vec<Range<u32>>, Vec<u8>)>,
-    BTreeSet<ObjectId>,
-    BTreeSet<ObjectId>,
+type FrameSummary = (Vec<DrawSummary>, BTreeSet<ObjectId>, BTreeSet<ObjectId>);
+
+type DrawSummary = (
+    [f64; 2],
+    f64,
+    [f64; 2],
+    Option<[u8; 4]>,
+    Vec<Range<u32>>,
+    Vec<u8>,
 );
 
 fn frame_summary(frame: PlanFrame) -> FrameSummary {
     let draws = frame
         .draws
         .into_iter()
-        .map(|draw| (draw.offset, draw.scale, draw.ranges, draw.bytes.to_vec()))
+        .map(|draw| {
+            (
+                draw.offset,
+                draw.scale,
+                draw.rotation,
+                draw.color,
+                draw.ranges,
+                draw.bytes.to_vec(),
+            )
+        })
         .collect();
     (draws, frame.cpu, frame.labels)
 }
@@ -457,11 +471,179 @@ fn indexed_queries_match_a_scan_of_every_chunk() {
     // ...and a small area visits a few chunks, not all of them.
     let mut visited = 0;
     let camera = view(Point2::new(10., 10.), 25.);
-    indexed.each_chunk(Cull::new(&camera).area(4.), ALL, |_, _| visited += 1);
+    let area = Cull::new(&camera).area(4.);
+    indexed.each_chunk(|_| Some(((), area)), |(), _, _| visited += 1);
     assert!(
         visited > 0 && visited * 4 < indexed.chunks.len(),
         "{visited}"
     );
+}
+
+/// Rotates by `angle`, scales by `scale`, then moves by `(x, y)`.
+fn similarity(angle: f64, scale: f64, x: f64, y: f64) -> Transform2 {
+    Transform2::rotation(angle)
+        .then(Transform2::scale(scale, scale))
+        .then(Transform2::translation(x, y))
+}
+
+#[test]
+fn styled_groups_are_culled_and_drawn_where_their_transform_places_them() {
+    let mut plan = Plan2d::new(Plan2dOptions::new());
+    plan.upsert(ObjectId(1), item(0, vec![line(0., 0., 4., 0.)]));
+    plan.upsert(
+        ObjectId(2),
+        item(1, vec![line(0., 0., 4., 0.)]).with_label(true),
+    );
+    // Group 1 turns a quarter and moves 1000 units right, in its own color.
+    let moved = Transform2::rotation(FRAC_PI_2).then(Transform2::translation(1000., 0.));
+    let red = [200, 0, 0, 128];
+    let style = |group: GroupId| {
+        Some(if group == GroupId(1) {
+            GroupStyle::new()
+                .with_transform(moved)
+                .with_color(Some(red))
+        } else {
+            GroupStyle::new()
+        })
+    };
+    let home = view(Point2::new(2., 0.), 100.);
+    plan.prepare_styled(&home, style);
+    let frame = plan.frame_styled(&home, style, &BTreeSet::new(), true);
+    assert_eq!(frame.draws.len(), 1);
+    assert_eq!(frame.draws[0].rotation, [1., 0.]);
+    assert_eq!(frame.draws[0].color, None);
+    assert!(frame.cpu.is_empty() && frame.labels.is_empty());
+    // Around (1000, 2) only the placed group is visible, rotated and recolored.
+    let away = view(Point2::new(1000., 2.), 100.);
+    assert!(
+        plan.frame(&away, ALL, &BTreeSet::new(), false)
+            .cpu
+            .is_empty()
+    );
+    plan.prepare_styled(&away, style);
+    let frame = plan.frame_styled(&away, style, &BTreeSet::new(), true);
+    assert_eq!(frame.draws.len(), 1);
+    let draw = &frame.draws[0];
+    let key = plan.entries[&ObjectId(2)].chunk.unwrap();
+    assert_eq!(draw.slot, plan.chunks[&key].slot);
+    assert!(draw.rotation[0].abs() < 1e-15 && draw.rotation[1] == 1.);
+    // 100 px per unit at two pixels per point.
+    assert_eq!(draw.scale, 200.);
+    assert_eq!(draw.color, Some(premultiply(red)));
+    // The chunk origin (16, 16) turns to (-16, 16) and moves to (984, 16): 16 units left of
+    // and 14 above the view center.
+    assert!((draw.offset[0] + 3200.).abs() < 1e-9 && (draw.offset[1] + 2800.).abs() < 1e-9);
+    assert_eq!(frame.labels, BTreeSet::from([ObjectId(2)]));
+    // The CPU path is culled the same way.
+    let cpu = plan.frame_styled(&away, style, &BTreeSet::new(), false);
+    assert_eq!(cpu.cpu, BTreeSet::from([ObjectId(2)]));
+    let cpu = plan.frame_styled(&home, style, &BTreeSet::new(), false);
+    assert_eq!(cpu.cpu, BTreeSet::from([ObjectId(1)]));
+}
+
+#[test]
+fn groups_the_gpu_cannot_draw_go_to_the_cpu_path_culled_through_their_transform() {
+    let mut plan = Plan2d::new(Plan2dOptions::new());
+    plan.upsert(ObjectId(1), item(0, vec![line(0., 0., 4., 0.)]));
+    plan.upsert(ObjectId(2), item(0, vec![line(300., 0., 304., 0.)]));
+    let mirror = Transform2::scale(-1., 1.);
+    let stretch = Transform2::scale(1., 2.);
+    let shear = Transform2 {
+        m12: 0.5,
+        ..Transform2::identity()
+    };
+    // Each puts object 1 around x = 500 and object 2 far from it.
+    for transform in [mirror, stretch, shear] {
+        let placed = transform.then(Transform2::translation(500., 0.));
+        let style = |_| Some(GroupStyle::new().with_transform(placed));
+        let camera = view(Point2::new(500., 0.), 100.);
+        plan.prepare_styled(&camera, style);
+        // A mirror has no rotation part and is not even encoded; the others fail the budget.
+        if transform == mirror {
+            assert!(plan.chunks.values().all(|chunk| chunk.instances.is_none()));
+        }
+        let frame = plan.frame_styled(&camera, style, &BTreeSet::new(), true);
+        assert!(frame.draws.is_empty());
+        assert_eq!(frame.cpu, BTreeSet::from([ObjectId(1)]), "{transform:?}");
+    }
+    // Without an inverse nothing can be culled.
+    let flat = |_| Some(GroupStyle::new().with_transform(Transform2::scale(0., 1.)));
+    let camera = view(Point2::new(500., 0.), 100.);
+    let frame = plan.frame_styled(&camera, flat, &BTreeSet::new(), true);
+    assert_eq!(frame.cpu, BTreeSet::from([ObjectId(1), ObjectId(2)]));
+}
+
+#[test]
+fn a_transform_near_a_similarity_is_drawn_within_the_budget() {
+    let mut plan = Plan2d::new(Plan2dOptions::new());
+    plan.upsert(ObjectId(1), item(0, vec![rect(0., 0., 30., 20.)]));
+    let camera = view(Point2::new(15., 10.), 100.);
+    let draws = |plan: &mut Plan2d, m22: f64| {
+        let style = |_| {
+            Some(GroupStyle::new().with_transform(Transform2 {
+                m22,
+                ..Transform2::identity()
+            }))
+        };
+        plan.prepare_styled(&camera, style);
+        plan.frame_styled(&camera, style, &BTreeSet::new(), true)
+            .draws
+            .len()
+    };
+    // A rounding-sized deviation is drawn as a similarity...
+    assert_eq!(draws(&mut plan, 1. + 1e-12), 1);
+    // ...one that would move strokes by pixels is not: 1e-3 of 16 units at 200 px per unit.
+    assert_eq!(draws(&mut plan, 1. + 1e-3), 0);
+}
+
+#[test]
+fn styled_queries_match_a_scan_of_every_chunk_and_miss_nothing_on_screen() {
+    let mut random = Lcg(11);
+    let mut indexed = Plan2d::new(Plan2dOptions::new());
+    let mut scanned = Plan2d::new(Plan2dOptions::new());
+    for index in 0..600 {
+        let item = spread_item(&mut random, index);
+        indexed.upsert(ObjectId(index), item.clone());
+        scanned.upsert(ObjectId(index), item);
+    }
+    scan_everything(&mut scanned);
+    let styles = [
+        GroupStyle::new().with_transform(similarity(0.3, 1.5, 120., -40.)),
+        GroupStyle::new().with_transform(Transform2::scale(-1., 1.)),
+        GroupStyle::new().with_color(Some([1, 2, 3, 255])),
+    ];
+    let style = |group: GroupId| styles.get(group.0 as usize).copied();
+    let overlay: BTreeSet<ObjectId> = (0..600).step_by(17).map(ObjectId).collect();
+    for zoom in [0.02, 0.4, 3., 25., 400.] {
+        let center = Point2::new(random.range(-320., 320.), random.range(-220., 220.));
+        let camera = view(center, zoom);
+        indexed.prepare_styled(&camera, style);
+        scanned.prepare_styled(&camera, style);
+        assert_eq!(
+            frame_summary(indexed.frame_styled(&camera, style, &overlay, true)),
+            frame_summary(scanned.frame_styled(&camera, style, &overlay, true)),
+            "zoom {zoom}"
+        );
+        // Every object whose placed bounds center is on the canvas is drawn by the CPU path.
+        let cpu = indexed
+            .frame_styled(&camera, style, &BTreeSet::new(), false)
+            .cpu;
+        for (id, entry) in &indexed.entries {
+            let (Some(bounds), Some(group)) = (entry.item.bounds, style(entry.item.group)) else {
+                continue;
+            };
+            let middle = group.transform.apply_point(Point2::new(
+                bounds.min.x * 0.5 + bounds.max.x * 0.5,
+                bounds.min.y * 0.5 + bounds.max.y * 0.5,
+            ));
+            let on_canvas = (middle.x - center.x).abs() * zoom < 400.
+                && (middle.y - center.y).abs() * zoom < 300.;
+            assert!(!on_canvas || cpu.contains(id), "{id:?} at zoom {zoom}");
+        }
+        if zoom >= 3. {
+            assert!(cpu.len() * 2 < indexed.len(), "zoom {zoom}: {}", cpu.len());
+        }
+    }
 }
 
 #[test]
@@ -543,6 +725,30 @@ fn hostile_input_neither_panics_nor_reaches_the_gpu() {
         for draw in &frame.draws {
             // Only the valid unit lines are on the GPU.
             assert!(words(&draw.bytes).iter().all(|w| w[8] & KIND_ARC == 0));
+        }
+        for transform in [
+            Transform2::translation(nan, 0.),
+            Transform2::scale(inf, inf),
+            Transform2::scale(1e300, 1e-300),
+            Transform2::scale(0., 0.),
+            similarity(1., 1e300, -1e300, 1e300),
+        ] {
+            let style = |_| {
+                Some(
+                    GroupStyle::new()
+                        .with_transform(transform)
+                        .with_color(Some([1, 2, 3, 4])),
+                )
+            };
+            plan.prepare_styled(&camera, style);
+            let frame = plan.frame_styled(&camera, style, &BTreeSet::new(), true);
+            assert!(
+                frame
+                    .draws
+                    .iter()
+                    .all(|draw| draw.offset.iter().all(|v| v.is_finite())
+                        && draw.scale.is_finite())
+            );
         }
         let _ = plan.near(
             Bounds2 {

@@ -7,8 +7,8 @@ used independently.
 
 - `PlanRenderer` draws `Plan2d` frames: analytic lines, polylines, arcs and circles with
   mitred corners, one-pixel antialiasing, hairline fading and premultiplied blending.
-  Chunk buffers are uploaded once per content generation; panning and zooming rewrite
-  32 bytes per chunk.
+  Chunk buffers are uploaded once per content generation; panning, zooming and moving,
+  rotating or recoloring a group rewrite 64 bytes per chunk.
 - `MeshRenderer` draws `MeshScene`s with an `OrbitCamera`, depth testing and flat
   lighting, with incremental mesh and camera updates.
 - `render_texture`, `render_offscreen` and `RenderTargetCache` render into reusable
