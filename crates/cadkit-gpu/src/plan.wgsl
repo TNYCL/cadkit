@@ -11,6 +11,12 @@ struct Chunk {
     ppp: f32,
     // Viewport of the draw: left, top, width, height (pixels).
     viewport: vec4<f32>,
+    // Rotation of the model axes in the view: (cos, sin), counter-clockwise, y up.
+    rotation: vec2<f32>,
+    // 1 replaces every instance color with `color`, 0 keeps them.
+    recolor: f32,
+    // Premultiplied replacement color.
+    color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> chunk: Chunk;
@@ -45,8 +51,15 @@ struct Varyings {
     @location(6) @interpolate(flat) flags: u32,
 };
 
+// Model axes to view axes (y up). Exact for the identity rotation (1, 0).
+fn rotate(v: vec2<f32>) -> vec2<f32> {
+    let r = chunk.rotation;
+    return vec2<f32>(r.x * v.x - r.y * v.y, r.y * v.x + r.x * v.y);
+}
+
 fn to_pixels(p: vec2<f32>) -> vec2<f32> {
-    return chunk.origin + vec2<f32>(p.x, -p.y) * chunk.scale;
+    let q = rotate(p);
+    return chunk.origin + vec2<f32>(q.x, -q.y) * chunk.scale;
 }
 
 fn to_clip(p: vec2<f32>) -> vec4<f32> {
@@ -55,7 +68,7 @@ fn to_clip(p: vec2<f32>) -> vec4<f32> {
 }
 
 fn screen_direction(bits: u32) -> vec2<f32> {
-    let d = unpack2x16snorm(bits);
+    let d = rotate(unpack2x16snorm(bits));
     return vec2<f32>(d.x, -d.y);
 }
 
@@ -86,7 +99,7 @@ fn vs_main(@builtin(vertex_index) index: u32, instance: Instance) -> Varyings {
     );
     let corner = corners[index];
     var out: Varyings;
-    out.color = instance.color;
+    out.color = mix(instance.color, chunk.color, chunk.recolor);
     out.flags = instance.flags;
     let stroke = stroke_of(instance.width);
     out.stroke = stroke;
@@ -117,8 +130,9 @@ fn vs_main(@builtin(vertex_index) index: u32, instance: Instance) -> Varyings {
         let r = instance.p1.x * chunk.scale;
         let s = bitcast<f32>(instance.extra.x);
         let e = bitcast<f32>(instance.extra.y);
-        let u0 = vec2<f32>(cos(s), sin(s));
-        let u1 = vec2<f32>(cos(e), sin(e));
+        // Boundary directions in view axes (y up); neighbouring pieces rotate the same bits.
+        let u0 = rotate(vec2<f32>(cos(s), sin(s)));
+        let u1 = rotate(vec2<f32>(cos(e), sin(e)));
         let e0 = c + vec2<f32>(u0.x, -u0.y) * r;
         let e1 = c + vec2<f32>(u1.x, -u1.y) * r;
         // A piece is at most a quarter turn: a quad along the chord, widened by the sagitta.

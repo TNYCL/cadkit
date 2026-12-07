@@ -6,6 +6,29 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-06
+
+### Added
+
+- `cadkit-scene`: `Plan2d::frame_styled` and `prepare_styled` take a `GroupStyle` per shown
+  group: a transform from the group's coordinates to the view and a color that replaces those
+  of its objects, changeable every frame without re-encoding chunks. Rotations, uniform scales
+  and translations are drawn on the GPU (`ChunkDraw::rotation`, `ChunkDraw::color`); other
+  transforms send the group to the CPU path, and a transform that is a similarity only up to
+  rounding is accepted within the screen error budget. Culling, label reports and the CPU path
+  follow each group's transform. `prepare` and `frame` are unchanged.
+- `cadkit-gpu`: `PlanRenderer` rotates instance positions, corner bisectors and arc angles
+  by `ChunkDraw::rotation` and applies `ChunkDraw::color`; an unrotated chunk without a
+  color is drawn with the same arithmetic as before. The per-chunk uniform grows from 32 to
+  64 bytes.
+- `cadkit-gpu`: `submit_texture_cached` submits a cached offscreen mesh render pass and
+  returns `(RenderedTexture, wgpu::SubmissionIndex)` without blocking `device.poll(Wait)`,
+  letting callers that share a `wgpu::Device` with a UI compositor avoid stalling unrelated
+  passes; `render_texture_cached` keeps its waiting behavior.
+- `cadkit-gpu`: `PlanRenderer::prepare_with_epoch` ties chunk buffer LRU aging and eviction
+  scans to a caller-supplied visual-frame epoch so multi-band passes within one visual frame
+  do not prematurely evict resident chunks; `prepare` is unchanged.
+
 ## [0.5.6] - 2026-12-06
 
 ### Changed
@@ -779,7 +802,8 @@ Fixed during development, before this first release:
 - No automatic TKGM/CityMax building inference or receiving-system acceptance.
 - DWG R13 (AC1012) is untested; entity coverage of all readers is still growing.
 
-[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/TNYCL/cadkit/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/TNYCL/cadkit/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/TNYCL/cadkit/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/TNYCL/cadkit/compare/v0.5.3...v0.5.4

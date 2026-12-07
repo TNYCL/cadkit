@@ -51,6 +51,12 @@ the camera rewrites only a few bytes per chunk. Objects in `frame.cpu` (chunks o
 precision budget, overlays such as a selection) are yours to draw, for example highlighted on
 top. GPU validation and out-of-memory errors are returned as `GpuError`s.
 
+To show groups somewhere else or in one color, such as storeys side by side or overlaid for
+comparison, call `prepare_styled` and `frame_styled` with a `GroupStyle` per group. Its
+transform maps the group into the view; rotations, uniform scales and translations stay on the
+GPU and cost nothing to change, other transforms send the group to `frame.cpu`, where you apply
+the transform yourself.
+
 From a checkout, an example renders a DWG, DXF or DGN plan to PNG offscreen (it reports CPU
 handoffs but does not draw them):
 

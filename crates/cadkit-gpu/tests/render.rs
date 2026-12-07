@@ -4,30 +4,43 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
-use cadkit_geom::{Arc, Circle, Curve, LineSegment, Point2};
+use cadkit_geom::{
+    Arc, Circle, Curve, GeometryTolerance, LineSegment, Point2, Polyline, Transform2,
+};
 use cadkit_gpu::{
     GpuError, MeshRenderer, OrbitCamera, PlanRenderer, PlanTarget, block_on, render_offscreen_with,
     wgpu,
 };
 use cadkit_scene::{
-    GroupId, Mesh3d, MeshScene, ObjectId, Plan2d, Plan2dOptions, PlanItem, PlanView,
+    ChunkDraw, GroupId, GroupStyle, Mesh3d, MeshScene, ObjectId, Plan2d, Plan2dOptions, PlanItem,
+    PlanView,
 };
 
 const W: u32 = 200;
 const H: u32 = 100;
 
+// Share one Vulkan instance/device across the test binary: creating and tearing down many
+// Mesa lavapipe instances concurrently in the same process races inside the software driver.
+static GPU: OnceLock<(wgpu::Instance, wgpu::Device, wgpu::Queue)> = OnceLock::new();
+
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     std::env::var_os("CADKIT_GPU_TESTS")?;
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .expect("CADKIT_GPU_TESTS is set but no adapter is available");
-    let info = adapter.get_info();
-    eprintln!(
-        "adapter: {} ({:?}, {})",
-        info.name, info.backend, info.driver
-    );
-    Some(block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap())
+    let (_, device, queue) = GPU.get_or_init(|| {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("CADKIT_GPU_TESTS is set but no adapter is available");
+        let info = adapter.get_info();
+        eprintln!(
+            "adapter: {} ({:?}, {})",
+            info.name, info.backend, info.driver
+        );
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        (instance, device, queue)
+    });
+    Some((device.clone(), queue.clone()))
 }
 
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Curve {
@@ -92,11 +105,23 @@ fn draw_with(
         "unexpected CPU objects {:?}",
         frame.cpu
     );
+    paint(device, queue, renderer, id, texture, &frame.draws)
+}
+
+/// Paints `draws` under `id` into `texture`, cleared to white, and reads it back.
+fn paint(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut PlanRenderer,
+    id: u64,
+    texture: &wgpu::Texture,
+    draws: &[ChunkDraw],
+) -> Vec<u8> {
     renderer.prepare(
         device,
         queue,
         id,
-        &frame.draws,
+        draws,
         PlanTarget::new([0., 0., W as f32, H as f32], 1.),
     );
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -306,6 +331,165 @@ fn one_renderer_follows_a_pan_over_many_frames() {
     assert_eq!(renderer.chunk_buffers(), 2);
 }
 
+fn target(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Draws `plan` with a style per group; every object must be on the GPU.
+fn draw_styled(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    plan: &mut Plan2d,
+    view: &PlanView,
+    style: impl Fn(GroupId) -> Option<GroupStyle> + Copy,
+) -> Vec<u8> {
+    plan.prepare_styled(view, style);
+    let frame = plan.frame_styled(view, style, &BTreeSet::new(), true);
+    assert!(
+        frame.cpu.is_empty(),
+        "unexpected CPU objects {:?}",
+        frame.cpu
+    );
+    let mut renderer = PlanRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    paint(
+        device,
+        queue,
+        &mut renderer,
+        1,
+        &target(device),
+        &frame.draws,
+    )
+}
+
+/// Largest difference of any channel between two images of the same size.
+fn max_difference(first: &[u8], second: &[u8]) -> u8 {
+    first
+        .iter()
+        .zip(second)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Strokes with corners, arc pieces and full circles around the origin, within 2.5 units.
+fn shapes() -> Vec<(ObjectId, Vec<Curve>, [u8; 4])> {
+    let point = Point2::new;
+    vec![
+        (
+            ObjectId(1),
+            vec![Curve::Polyline(Polyline {
+                points: vec![
+                    point(-2.5, -1.5),
+                    point(1., -1.5),
+                    point(1., 0.5),
+                    point(-2.5, 0.5),
+                ],
+                closed: true,
+            })],
+            [0, 0, 0, 255],
+        ),
+        (
+            ObjectId(2),
+            vec![Curve::Polyline(Polyline {
+                points: vec![point(-2., 2.), point(0., 1.), point(2.4, 2.)],
+                closed: false,
+            })],
+            [0, 120, 0, 255],
+        ),
+        (
+            ObjectId(3),
+            vec![Curve::Arc(Arc {
+                center: point(1.5, -0.5),
+                radius: 1.,
+                start_angle: -0.4,
+                sweep_angle: 2.6,
+            })],
+            [0, 0, 255, 128],
+        ),
+        (
+            ObjectId(4),
+            vec![Curve::Circle(Circle {
+                center: point(-1.2, -0.4),
+                radius: 0.7,
+            })],
+            [255, 0, 0, 255],
+        ),
+        (
+            ObjectId(5),
+            vec![line(-2.5, -2.2, 2.5, -1.9)],
+            [90, 60, 30, 255],
+        ),
+    ]
+}
+
+#[test]
+fn placed_groups_draw_like_transformed_geometry() {
+    let Some((device, queue)) = gpu() else { return };
+    // Turned, enlarged and moved; the result stays within the 20 x 10 unit canvas.
+    let placement = Transform2::rotation(0.7)
+        .then(Transform2::scale(1.5, 1.5))
+        .then(Transform2::translation(2., 0.2));
+    let tolerance = GeometryTolerance::default();
+    let mut placed = Plan2d::new(Plan2dOptions::new());
+    let mut moved = Plan2d::new(Plan2dOptions::new());
+    for (id, curves, color) in shapes() {
+        let transformed = curves
+            .iter()
+            .map(|curve| curve.transformed(placement, &tolerance).unwrap())
+            .collect();
+        placed.upsert(id, PlanItem::new(GroupId(0), curves, color, 2.));
+        moved.upsert(id, PlanItem::new(GroupId(0), transformed, color, 2.));
+    }
+    let view = PlanView::new(Point2::new(0., 0.), 10., [W as f64, H as f64], W as f64);
+    let style = |_| Some(GroupStyle::new().with_transform(placement));
+    let drawn = draw_styled(&device, &queue, &mut placed, &view, style);
+    let expected = draw_styled(&device, &queue, &mut moved, &view, |_| {
+        Some(GroupStyle::new())
+    });
+    let inked = expected
+        .chunks(4)
+        .filter(|p| p[0] < 200 || p[1] < 200 || p[2] < 200);
+    assert!(inked.count() > 500, "the shapes are on the canvas");
+    let difference = max_difference(&drawn, &expected);
+    assert!(
+        difference <= 3,
+        "placed and transformed strokes differ by {difference}"
+    );
+}
+
+#[test]
+fn group_color_replaces_object_colors() {
+    let Some((device, queue)) = gpu() else { return };
+    let view = PlanView::new(Point2::new(0., 0.), 10., [W as f64, H as f64], W as f64);
+    for color in [[200, 30, 0, 255], [0, 0, 255, 128]] {
+        let mut recolored = Plan2d::new(Plan2dOptions::new());
+        let mut painted = Plan2d::new(Plan2dOptions::new());
+        for (id, curves, own) in shapes() {
+            recolored.upsert(id, PlanItem::new(GroupId(0), curves.clone(), own, 2.));
+            painted.upsert(id, PlanItem::new(GroupId(0), curves, color, 2.));
+        }
+        let style = |_| Some(GroupStyle::new().with_color(Some(color)));
+        let drawn = draw_styled(&device, &queue, &mut recolored, &view, style);
+        let expected = draw_styled(&device, &queue, &mut painted, &view, |_| {
+            Some(GroupStyle::new())
+        });
+        assert_eq!(max_difference(&drawn, &expected), 0, "{color:?}");
+    }
+}
+
 fn quad(id: u64, z: f64, color: [u8; 4]) -> Mesh3d {
     Mesh3d::new(
         ObjectId(id),
@@ -387,4 +571,100 @@ fn mesh_errors_are_typed() {
             ..
         })
     ));
+}
+
+#[test]
+fn submit_texture_cached_submits_without_waiting_and_reuses_targets() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0., 1.5, 10., 0.6);
+    let scene = MeshScene::new(1, vec![quad(1, 0., [200, 30, 30, 255])]);
+    let renderer = block_on(MeshRenderer::new(
+        &device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ))
+    .unwrap();
+    let prepared =
+        block_on(renderer.prepare(&device, &scene, camera, W as f32 / H as f32, 1e-4)).unwrap();
+    let mut targets = cadkit_gpu::RenderTargetCache::default();
+    let recycler = targets.recycler();
+
+    let (first, sub1) = block_on(cadkit_gpu::submit_texture_cached(
+        &device,
+        &queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(sub1),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    assert_eq!((first.width, first.height), (W, H));
+    recycler.recycle(first);
+
+    let (second, sub2) = block_on(cadkit_gpu::submit_texture_cached(
+        &device,
+        &queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(sub2),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    assert_eq!((second.width, second.height), (W, H));
+    assert_eq!(targets.stats().color_allocations, 1);
+    assert_eq!(targets.stats().color_reuses, 1);
+}
+
+#[test]
+fn prepare_with_epoch_ages_chunks_by_visual_frame_not_band_count() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut plan = Plan2d::new(Plan2dOptions::new());
+    plan.upsert(
+        ObjectId(1),
+        PlanItem::new(
+            GroupId(0),
+            vec![Curve::Line(LineSegment {
+                start: Point2::new(0., 0.),
+                end: Point2::new(5., 0.),
+            })],
+            [255, 0, 0, 255],
+            2.,
+        ),
+    );
+    let view = PlanView::new(Point2::new(2.5, 0.), 20., [W as f64, H as f64], W as f64);
+    plan.prepare(&view, |_| true);
+    let frame = plan.frame(&view, |_| true, &Default::default(), true);
+    assert!(!frame.draws.is_empty());
+
+    let mut renderer = PlanRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let target = PlanTarget::new([0., 0., W as f32, H as f32], 1.);
+    // Upload chunk on epoch 1, then run 800 empty band prepares spanning only 160 visual epochs
+    // (5 bands per frame). With per-call aging the chunk would be evicted after 600 calls;
+    // with explicit epoch aging it stays resident until 600 visual frames have elapsed.
+    renderer.prepare_with_epoch(&device, &queue, 1, 1, &frame.draws, target);
+    assert_eq!(renderer.chunk_buffers(), 1);
+    let mut paint_id = 2u64;
+    for epoch in 2..=160u64 {
+        for _band in 0..5 {
+            renderer.prepare_with_epoch(&device, &queue, paint_id, epoch, &[], target);
+            paint_id += 1;
+        }
+    }
+    assert_eq!(renderer.chunk_buffers(), 1);
+    // Advancing past 600 visual epochs evicts the unused chunk on the next 64-epoch scan.
+    renderer.prepare_with_epoch(&device, &queue, paint_id, 640, &[], target);
+    assert_eq!(renderer.chunk_buffers(), 0);
 }

@@ -4,7 +4,7 @@
 //!   into fixed-size chunks. Each chunk encodes its curves once into GPU instances
 //!   ([`layout`]) in f32 coordinates relative to the chunk center; every frame checks the
 //!   f32 representation error against a screen-space budget and hands chunks that exceed it
-//!   back to the caller's CPU path.
+//!   back to the caller's CPU path. A [`GroupStyle`] places and recolors a group per frame.
 //! - [`mesh`]: [`Mesh3d`] triangle meshes in f64 world coordinates and
 //!   [`relative_positions`], the error-checked f64 to f32 conversion for upload.
 //! - [`triangulate()`]: ear clipping of one planar polygon with holes, bounded and panic-free
@@ -48,7 +48,9 @@ pub use buffers::{
     LayerRange, LineBuffer, LineReport, RayHit, SceneItem, SceneItems, SurfaceMesh, SurfaceReport,
 };
 pub use mesh::{Mesh3d, MeshBudget, MeshScene, relative_positions};
-pub use plan::{ChunkDraw, Plan2d, Plan2dOptions, PlanFrame, PlanItem, PlanView, curve_bounds};
+pub use plan::{
+    ChunkDraw, GroupStyle, Plan2d, Plan2dOptions, PlanFrame, PlanItem, PlanView, curve_bounds,
+};
 pub use triangulate::triangulate;
 
 /// Identifier of one caller object. The caller assigns it; [`Plan2d`] draws objects of a
