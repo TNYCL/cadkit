@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use cadkit_geom::{
     Arc, Circle, Curve, GeometryTolerance, LineSegment, Point2, Polyline, Transform2,
@@ -20,17 +21,26 @@ use cadkit_scene::{
 const W: u32 = 200;
 const H: u32 = 100;
 
+// Share one Vulkan instance/device across the test binary: creating and tearing down many
+// Mesa lavapipe instances concurrently in the same process races inside the software driver.
+static GPU: OnceLock<(wgpu::Instance, wgpu::Device, wgpu::Queue)> = OnceLock::new();
+
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     std::env::var_os("CADKIT_GPU_TESTS")?;
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .expect("CADKIT_GPU_TESTS is set but no adapter is available");
-    let info = adapter.get_info();
-    eprintln!(
-        "adapter: {} ({:?}, {})",
-        info.name, info.backend, info.driver
-    );
-    Some(block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap())
+    let (_, device, queue) = GPU.get_or_init(|| {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("CADKIT_GPU_TESTS is set but no adapter is available");
+        let info = adapter.get_info();
+        eprintln!(
+            "adapter: {} ({:?}, {})",
+            info.name, info.backend, info.driver
+        );
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        (instance, device, queue)
+    });
+    Some((device.clone(), queue.clone()))
 }
 
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Curve {
