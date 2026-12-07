@@ -136,6 +136,9 @@ pub async fn render_texture(
 
 /// Like [`render_texture`], reusing the depth texture and recycled color textures of
 /// `targets`. The renderer must target `Rgba8UnormSrgb`.
+///
+/// Waits for the submitted GPU work to finish before returning; use [`submit_texture_cached`]
+/// when sharing `device` with an interactive UI compositor.
 pub async fn render_texture_cached(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -145,6 +148,34 @@ pub async fn render_texture_cached(
     height: u32,
     targets: &mut RenderTargetCache,
 ) -> Result<RenderedTexture, GpuError> {
+    let (rendered, submission) =
+        submit_texture_cached(device, queue, renderer, prepared, width, height, targets).await?;
+    // Bound the GPU work before the caller accepts another frame.
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(15)),
+        })
+        .map_err(|error| GpuError::Poll(error.to_string()))?;
+    Ok(rendered)
+}
+
+/// Encodes and submits a mesh render pass into a pooled `Rgba8UnormSrgb` texture without
+/// blocking `device` on completion.
+///
+/// Callers sharing `device` and `queue` with an interactive UI compositor can submit work on a
+/// background thread and avoid stalling unrelated passes on `device.poll(Wait)`. The returned
+/// [`wgpu::SubmissionIndex`] can be polled or tracked asynchronously if explicit completion
+/// pacing is needed.
+pub async fn submit_texture_cached(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &MeshRenderer,
+    prepared: &PreparedMeshes,
+    width: u32,
+    height: u32,
+    targets: &mut RenderTargetCache,
+) -> Result<(RenderedTexture, wgpu::SubmissionIndex), GpuError> {
     let max = device.limits().max_texture_dimension_2d;
     if width == 0 || height == 0 || width > max || height > max {
         return Err(GpuError::TextureSize(width, height));
@@ -243,24 +274,20 @@ pub async fn render_texture_cached(
         renderer.paint(&mut pass, prepared);
     }
     let submission = queue.submit([encoder.finish()]);
-    // Bound the GPU work before the caller accepts another frame.
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(std::time::Duration::from_secs(15)),
-        })
-        .map_err(|error| GpuError::Poll(error.to_string()))?;
     check(validation, allocation).await?;
     let view = output.create_view(&wgpu::TextureViewDescriptor {
         format: Some(wgpu::TextureFormat::Rgba8Unorm),
         ..Default::default()
     });
-    Ok(RenderedTexture {
-        texture: output,
-        view,
-        width,
-        height,
-    })
+    Ok((
+        RenderedTexture {
+            texture: output,
+            view,
+            width,
+            height,
+        },
+        submission,
+    ))
 }
 
 /// RGBA pixels read back from the GPU.

@@ -199,7 +199,29 @@ impl PlanRenderer {
         draws: &[ChunkDraw],
         target: PlanTarget,
     ) {
-        self.frame += 1;
+        let next_epoch = self.frame.saturating_add(1);
+        self.prepare_with_epoch(device, queue, id, next_epoch, draws, target);
+    }
+
+    /// Like [`Self::prepare`], but ties chunk LRU aging and eviction scans to a caller-supplied
+    /// monotonic visual-frame `epoch`.
+    ///
+    /// Callers that split one visual frame into several layered draw bands (each with a distinct
+    /// paint `id`) pass the same `epoch` for every band in that frame so chunk buffers are aged
+    /// once per visual frame instead of once per band.
+    pub fn prepare_with_epoch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        epoch: u64,
+        draws: &[ChunkDraw],
+        target: PlanTarget,
+    ) {
+        let advanced = epoch > self.frame;
+        if advanced {
+            self.frame = epoch;
+        }
         let frame = self.frame;
         let stride = usize::try_from(self.stride).unwrap_or(usize::MAX);
         let mut uniforms = vec![0u8; draws.len().max(1).saturating_mul(stride)];
@@ -276,7 +298,7 @@ impl PlanRenderer {
                 draw.ranges.clone(),
             ));
         }
-        if frame.is_multiple_of(EVICT_SCAN) {
+        if advanced && frame.is_multiple_of(EVICT_SCAN) {
             self.chunks
                 .retain(|_, chunk| frame.saturating_sub(chunk.used) < EVICT_FRAMES);
         }

@@ -21,6 +21,13 @@ All notable changes are recorded here. The format follows
   by `ChunkDraw::rotation` and applies `ChunkDraw::color`; an unrotated chunk without a
   color is drawn with the same arithmetic as before. The per-chunk uniform grows from 32 to
   64 bytes.
+- `cadkit-gpu`: `submit_texture_cached` submits a cached offscreen mesh render pass and
+  returns `(RenderedTexture, wgpu::SubmissionIndex)` without blocking `device.poll(Wait)`,
+  letting callers that share a `wgpu::Device` with a UI compositor avoid stalling unrelated
+  passes; `render_texture_cached` keeps its waiting behavior.
+- `cadkit-gpu`: `PlanRenderer::prepare_with_epoch` ties chunk buffer LRU aging and eviction
+  scans to a caller-supplied visual-frame epoch so multi-band passes within one visual frame
+  do not prematurely evict resident chunks; `prepare` is unchanged.
 
 ## [0.5.6] - 2026-12-06
 

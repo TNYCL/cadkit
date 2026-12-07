@@ -562,3 +562,99 @@ fn mesh_errors_are_typed() {
         })
     ));
 }
+
+#[test]
+fn submit_texture_cached_submits_without_waiting_and_reuses_targets() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0., 1.5, 10., 0.6);
+    let scene = MeshScene::new(1, vec![quad(1, 0., [200, 30, 30, 255])]);
+    let renderer = block_on(MeshRenderer::new(
+        &device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ))
+    .unwrap();
+    let prepared =
+        block_on(renderer.prepare(&device, &scene, camera, W as f32 / H as f32, 1e-4)).unwrap();
+    let mut targets = cadkit_gpu::RenderTargetCache::default();
+    let recycler = targets.recycler();
+
+    let (first, sub1) = block_on(cadkit_gpu::submit_texture_cached(
+        &device,
+        &queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(sub1),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    assert_eq!((first.width, first.height), (W, H));
+    recycler.recycle(first);
+
+    let (second, sub2) = block_on(cadkit_gpu::submit_texture_cached(
+        &device,
+        &queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(sub2),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    assert_eq!((second.width, second.height), (W, H));
+    assert_eq!(targets.stats().color_allocations, 1);
+    assert_eq!(targets.stats().color_reuses, 1);
+}
+
+#[test]
+fn prepare_with_epoch_ages_chunks_by_visual_frame_not_band_count() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut plan = Plan2d::new(Plan2dOptions::new());
+    plan.upsert(
+        ObjectId(1),
+        PlanItem::new(
+            GroupId(0),
+            vec![Curve::Line(LineSegment {
+                start: Point2::new(0., 0.),
+                end: Point2::new(5., 0.),
+            })],
+            [255, 0, 0, 255],
+            2.,
+        ),
+    );
+    let view = PlanView::new(Point2::new(2.5, 0.), 20., [W as f64, H as f64], W as f64);
+    plan.prepare(&view, |_| true);
+    let frame = plan.frame(&view, |_| true, &Default::default(), true);
+    assert!(!frame.draws.is_empty());
+
+    let mut renderer = PlanRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let target = PlanTarget::new([0., 0., W as f32, H as f32], 1.);
+    // Upload chunk on epoch 1, then run 800 empty band prepares spanning only 160 visual epochs
+    // (5 bands per frame). With per-call aging the chunk would be evicted after 600 calls;
+    // with explicit epoch aging it stays resident until 600 visual frames have elapsed.
+    renderer.prepare_with_epoch(&device, &queue, 1, 1, &frame.draws, target);
+    assert_eq!(renderer.chunk_buffers(), 1);
+    let mut paint_id = 2u64;
+    for epoch in 2..=160u64 {
+        for _band in 0..5 {
+            renderer.prepare_with_epoch(&device, &queue, paint_id, epoch, &[], target);
+            paint_id += 1;
+        }
+    }
+    assert_eq!(renderer.chunk_buffers(), 1);
+    // Advancing past 600 visual epochs evicts the unused chunk on the next 64-epoch scan.
+    renderer.prepare_with_epoch(&device, &queue, paint_id, 640, &[], target);
+    assert_eq!(renderer.chunk_buffers(), 0);
+}

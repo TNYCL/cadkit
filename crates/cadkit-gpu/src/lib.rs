@@ -30,7 +30,7 @@ pub use plan::{PlanRenderer, PlanTarget};
 pub use target::{
     AdapterSummary, OffscreenImage, RenderTargetCache, RenderTargetStats, RenderTextureRecycler,
     RenderedTexture, render_offscreen, render_offscreen_with, render_texture,
-    render_texture_cached,
+    render_texture_cached, submit_texture_cached,
 };
 
 /// Why a GPU operation failed.
