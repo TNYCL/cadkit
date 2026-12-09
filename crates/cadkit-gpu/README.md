@@ -10,7 +10,10 @@ used independently.
   Chunk buffers are uploaded once per content generation; panning, zooming and moving,
   rotating or recoloring a group rewrite 64 bytes per chunk.
 - `MeshRenderer` draws `MeshScene`s with an `OrbitCamera`, depth testing and flat
-  lighting, with incremental mesh and camera updates.
+  lighting, with incremental mesh and camera updates. Edge segments given with a mesh
+  (`Mesh3d::edges`) are drawn over its faces in the same pass: depth-tested, so hidden edges
+  stay hidden, a constant width in pixels scaled by the display factor, antialiased, in the
+  color of an `EdgeStyle`.
 - `render_texture`, `render_offscreen` and `RenderTargetCache` render into reusable
   textures or read RGBA back.
 

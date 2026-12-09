@@ -17,10 +17,11 @@ Two Rust crates turn drawings into pixels, separately from file I/O:
   arcs and circles in fixed-size chunks, encodes each chunk once for the GPU in `f32`
   coordinates relative to the chunk centre, and checks every frame whether that precision
   still meets a screen-space error budget. Chunks that do not, and objects you mark as
-  overlays, are handed back for your CPU drawing path. `Mesh3d` holds `f64` triangle meshes.
+  overlays, are handed back for your CPU drawing path. `Mesh3d` holds `f64` triangle meshes
+  and, optionally, edge segments to draw over them.
 - **`cadkit-gpu`** draws them with `wgpu` 30 (re-exported as `cadkit_gpu::wgpu`): analytic
-  antialiased strokes with mitred corners, lit depth-tested meshes with an orbit camera, and
-  offscreen rendering with readback. The renderers take your device, queue and render pass;
+  antialiased strokes with mitred corners, lit depth-tested meshes with an orbit camera and
+  depth-tested edge lines of a constant pixel width, and offscreen rendering with readback. The renderers take your device, queue and render pass;
   they open no window, so any UI toolkit can host them.
 
 Neither is exposed by the Python, JavaScript or C packages; cadkit-wasm renders through SVG.

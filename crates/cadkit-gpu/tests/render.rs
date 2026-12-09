@@ -10,8 +10,8 @@ use cadkit_geom::{
     Arc, Circle, Curve, GeometryTolerance, LineSegment, Point2, Polyline, Transform2,
 };
 use cadkit_gpu::{
-    GpuError, MeshRenderer, OrbitCamera, PlanRenderer, PlanTarget, block_on, render_offscreen_with,
-    wgpu,
+    EdgeStyle, GpuError, MeshRenderer, OrbitCamera, PlanRenderer, PlanTarget, RenderTargetCache,
+    block_on, render_offscreen_with, render_texture_cached, submit_texture_cached, wgpu,
 };
 use cadkit_scene::{
     ChunkDraw, GroupId, GroupStyle, Mesh3d, MeshScene, ObjectId, Plan2d, Plan2dOptions, PlanItem,
@@ -667,4 +667,396 @@ fn prepare_with_epoch_ages_chunks_by_visual_frame_not_band_count() {
     // Advancing past 600 visual epochs evicts the unused chunk on the next 64-epoch scan.
     renderer.prepare_with_epoch(&device, &queue, paint_id, 640, &[], target);
     assert_eq!(renderer.chunk_buffers(), 0);
+}
+
+/// Renders `scene` on a white background with `style` (the default when `None`) through
+/// `render_texture_cached` and reads it back.
+fn render_edged(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &MeshScene,
+    camera: OrbitCamera,
+    style: Option<EdgeStyle>,
+) -> Vec<u8> {
+    let renderer = block_on(MeshRenderer::new(
+        device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ))
+    .unwrap();
+    let mut prepared =
+        block_on(renderer.prepare(device, scene, camera, W as f32 / H as f32, 1e-4)).unwrap();
+    if let Some(style) = style {
+        prepared.set_edge_style(queue, style);
+    }
+    let mut targets = RenderTargetCache::default();
+    targets.set_background_srgb([255, 255, 255]);
+    let image = block_on(render_texture_cached(
+        device,
+        queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    read(device, queue, &image.texture)
+}
+
+/// Pixel position of a model point (the camera target is the origin).
+fn project(camera: OrbitCamera, point: [f64; 3]) -> (u32, u32) {
+    let m = camera.matrix(W as f32 / H as f32).unwrap();
+    let v = [point[0] as f32, point[1] as f32, point[2] as f32, 1.];
+    let clip: Vec<f32> = (0..4)
+        .map(|row| (0..4).map(|col| m[col * 4 + row] * v[col]).sum())
+        .collect();
+    let x = (clip[0] / clip[3] * 0.5 + 0.5) * W as f32;
+    let y = (0.5 - clip[1] / clip[3] * 0.5) * H as f32;
+    (x as u32, y as u32)
+}
+
+fn is_dark(pixel: [u8; 4]) -> bool {
+    pixel[..3].iter().all(|&c| c < 60)
+}
+
+fn dark_pixels(image: &[u8]) -> usize {
+    image
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| is_dark(**p))
+        .count()
+}
+
+/// The four sides of `quad(_, z, _)`.
+fn outline(z: f64) -> Vec<[[f64; 3]; 2]> {
+    let corners = [[-1., -1., z], [1., -1., z], [1., 1., z], [-1., 1., z]];
+    (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect()
+}
+
+#[test]
+fn edges_outline_faces_without_changing_them() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0.3, 1.2, 10., 0.6);
+    let plain = MeshScene::new(1, vec![quad(1, 0., [0, 200, 0, 255])]);
+    let edged = MeshScene::new(
+        1,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(outline(0.))],
+    );
+    let without = render_edged(&device, &queue, &plain, camera, None);
+    let with = render_edged(
+        &device,
+        &queue,
+        &edged,
+        camera,
+        Some(EdgeStyle::new([0, 0, 0, 255], 2.)),
+    );
+    assert_eq!(dark_pixels(&without), 0);
+    // Every side is drawn along its whole length.
+    for [a, b] in outline(0.) {
+        for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            let point = [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+            let (x, y) = project(camera, point);
+            assert!(is_dark(pixel(&with, x, y)), "{point:?} at ({x}, {y})");
+        }
+    }
+    // The faces keep their color away from the edges, and the background stays clear.
+    let (x, y) = project(camera, [0., 0., 0.]);
+    assert_eq!(pixel(&with, x, y), pixel(&without, x, y));
+    assert_eq!(pixel(&with, 2, 2), [255, 255, 255, 255]);
+    // A hidden style draws exactly the scene without edges.
+    let hidden = render_edged(&device, &queue, &edged, camera, Some(EdgeStyle::hidden()));
+    assert_eq!(hidden, without);
+}
+
+#[test]
+fn edges_behind_faces_stay_hidden() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0., 1.5, 10., 0.6);
+    let style = Some(EdgeStyle::new([0, 0, 0, 255], 3.));
+    let line = |z| vec![[[-0.5, 0., z], [0.5, 0., z]]];
+    // The edge lies on the lower square; the upper red one covers it.
+    let covered = MeshScene::new(
+        1,
+        vec![
+            quad(1, 0., [0, 200, 0, 255]).with_edges(line(0.)),
+            quad(2, 0.5, [200, 0, 0, 255]),
+        ],
+    );
+    let image = render_edged(&device, &queue, &covered, camera, style);
+    assert_eq!(dark_pixels(&image), 0);
+    let (x, y) = project(camera, [0., 0., 0.5]);
+    assert!(pixel(&image, x, y)[0] > 100, "{:?}", pixel(&image, x, y));
+    // On the upper square the same edge is visible.
+    let on_top = MeshScene::new(
+        1,
+        vec![
+            quad(1, 0., [0, 200, 0, 255]),
+            quad(2, 0.5, [200, 0, 0, 255]).with_edges(line(0.5)),
+        ],
+    );
+    let image = render_edged(&device, &queue, &on_top, camera, style);
+    assert!(is_dark(pixel(&image, x, y)), "{:?}", pixel(&image, x, y));
+}
+
+#[test]
+fn edges_on_grazing_faces_do_not_flicker_into_them() {
+    let Some((device, queue)) = gpu() else { return };
+    // A low camera sees the square at a steep depth slope; edges across its middle, one
+    // across and one along the view direction, must stay visible over their whole length.
+    let camera = OrbitCamera::new([0., 0., 0.], 0.4, 0.2, 6., 0.6);
+    let edges = vec![
+        [[-0.8, 0., 0.], [0.8, 0., 0.]],
+        [[0., -0.8, 0.], [0., 0.8, 0.]],
+    ];
+    let scene = MeshScene::new(
+        1,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(edges.clone())],
+    );
+    let image = render_edged(
+        &device,
+        &queue,
+        &scene,
+        camera,
+        Some(EdgeStyle::new([0, 0, 0, 255], 2.)),
+    );
+    for [a, b] in edges {
+        for step in 1..10 {
+            let t = f64::from(step) / 10.;
+            let point = [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+            let (x, y) = project(camera, point);
+            assert!(
+                is_dark(pixel(&image, x, y)),
+                "{point:?} at ({x}, {y}): {:?}",
+                pixel(&image, x, y)
+            );
+        }
+    }
+}
+
+/// Sum of the channel differences between two images of the same size.
+fn ink(image: &[u8], background: &[u8]) -> u64 {
+    image
+        .iter()
+        .zip(background)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum()
+}
+
+#[test]
+fn edge_width_follows_the_scale_factor() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0., 1.5, 10., 0.6);
+    let plain = render_edged(
+        &device,
+        &queue,
+        &MeshScene::new(1, vec![quad(1, 0., [0, 200, 0, 255])]),
+        camera,
+        None,
+    );
+    let scene = MeshScene::new(
+        1,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(outline(0.))],
+    );
+    let drawn = |style| render_edged(&device, &queue, &scene, camera, Some(style));
+    let black = [0, 0, 0, 255];
+    let thin = ink(&drawn(EdgeStyle::new(black, 1.)), &plain);
+    let scaled = ink(
+        &drawn(EdgeStyle::new(black, 1.).with_pixels_per_point(3.)),
+        &plain,
+    );
+    let hairline = ink(&drawn(EdgeStyle::new(black, 0.25)), &plain);
+    // The outline is about 130 pixels long.
+    assert!(thin > 100 * 255, "{thin}");
+    assert!(scaled > 2 * thin, "{thin} -> {scaled}");
+    assert!(hairline > 0 && hairline < thin / 2, "{hairline} vs {thin}");
+    // Colors other than black are drawn too.
+    let red = drawn(EdgeStyle::new([255, 0, 0, 255], 3.));
+    let (x, y) = project(camera, [0., -1., 0.]);
+    let p = pixel(&red, x, y);
+    assert!(p[0] > 200 && p[1] < 60 && p[2] < 60, "{p:?}");
+}
+
+#[test]
+fn edges_crossing_the_camera_plane_are_clipped() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0., 1.2, 5., 0.6);
+    // From the square to far behind the eye.
+    let scene = MeshScene::new(
+        1,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(vec![[[0.5, 0.5, 0.], [8., 1.5, 40.]]])],
+    );
+    let image = render_edged(
+        &device,
+        &queue,
+        &scene,
+        camera,
+        Some(EdgeStyle::new([0, 0, 0, 255], 2.)),
+    );
+    let dark = dark_pixels(&image);
+    assert!(dark > 0 && dark < (W * H / 5) as usize, "{dark}");
+    let (x, y) = project(camera, [0.5, 0.5, 0.]);
+    assert!(is_dark(pixel(&image, x, y)), "{:?}", pixel(&image, x, y));
+}
+
+#[test]
+fn submitted_and_waited_frames_draw_the_same_edges() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0.3, 1.2, 10., 0.6);
+    let scene = MeshScene::new(
+        1,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(outline(0.))],
+    );
+    let renderer = block_on(MeshRenderer::new(
+        &device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ))
+    .unwrap();
+    let mut prepared =
+        block_on(renderer.prepare(&device, &scene, camera, W as f32 / H as f32, 1e-4)).unwrap();
+    assert_eq!(prepared.edge_count(), 4);
+    let style = EdgeStyle::new([0, 0, 0, 255], 1.5).with_pixels_per_point(1.5);
+    prepared.set_edge_style(&queue, style);
+    assert_eq!(prepared.edge_style(), style);
+    let mut targets = RenderTargetCache::default();
+    targets.set_background_srgb([255, 255, 255]);
+    let (submitted, submission) = block_on(submit_texture_cached(
+        &device,
+        &queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    let submitted = read(&device, &queue, &submitted.texture);
+    let waited = render_edged(&device, &queue, &scene, camera, Some(style));
+    assert!(dark_pixels(&submitted) > 60);
+    assert_eq!(submitted, waited);
+}
+
+#[test]
+fn edges_update_with_their_mesh() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0., 1.5, 10., 0.6);
+    let line = |y| vec![[[-0.8, y, 0.], [0.8, y, 0.]]];
+    let scene = |y| MeshScene::new(1, vec![quad(1, 0., [0, 200, 0, 255]).with_edges(line(y))]);
+    let renderer = block_on(MeshRenderer::new(
+        &device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ))
+    .unwrap();
+    let mut prepared =
+        block_on(renderer.prepare(&device, &scene(0.5), camera, W as f32 / H as f32, 1e-4))
+            .unwrap();
+    prepared.set_edge_style(&queue, EdgeStyle::new([0, 0, 0, 255], 2.));
+    assert!(prepared.update_meshes(&queue, &scene(-0.5), 1e-4).unwrap());
+    let mut targets = RenderTargetCache::default();
+    targets.set_background_srgb([255, 255, 255]);
+    let image = block_on(render_texture_cached(
+        &device,
+        &queue,
+        &renderer,
+        &prepared,
+        W,
+        H,
+        &mut targets,
+    ))
+    .unwrap();
+    let image = read(&device, &queue, &image.texture);
+    let (x, y) = project(camera, [0., -0.5, 0.]);
+    assert!(is_dark(pixel(&image, x, y)));
+    let (x, y) = project(camera, [0., 0.5, 0.]);
+    assert!(!is_dark(pixel(&image, x, y)));
+    // A different number of edges needs a new preparation.
+    let more = MeshScene::new(
+        2,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(outline(0.))],
+    );
+    assert!(!prepared.update_meshes(&queue, &more, 1e-4).unwrap());
+}
+
+#[test]
+fn painted_edges_need_the_viewport_of_the_pass() {
+    let Some((device, queue)) = gpu() else { return };
+    let camera = OrbitCamera::new([0., 0., 0.], 0.3, 1.2, 10., 0.6);
+    let scene = MeshScene::new(
+        1,
+        vec![quad(1, 0., [0, 200, 0, 255]).with_edges(outline(0.))],
+    );
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let renderer = block_on(MeshRenderer::new(&device, format)).unwrap();
+    let mut prepared =
+        block_on(renderer.prepare(&device, &scene, camera, W as f32 / H as f32, 1e-4)).unwrap();
+    let style = EdgeStyle::new([0, 0, 0, 255], 2.);
+    prepared.set_edge_style(&queue, style);
+    let texture = |format| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let color = texture(format);
+    let depth = texture(wgpu::TextureFormat::Depth32Float);
+    let paint = |prepared: &cadkit_gpu::PreparedMeshes| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let color = color.create_view(&Default::default());
+            let depth = depth.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            renderer.paint(&mut pass, prepared);
+        }
+        queue.submit([encoder.finish()]);
+        read(&device, &queue, &color)
+    };
+    // Without a viewport only the faces are drawn.
+    assert_eq!(dark_pixels(&paint(&prepared)), 0);
+    prepared.set_edge_viewport(&queue, [0., 0., W as f32, H as f32]);
+    let edged = paint(&prepared);
+    assert!(dark_pixels(&edged) > 60);
+    assert_eq!(
+        edged,
+        render_edged(&device, &queue, &scene, camera, Some(style))
+    );
+    prepared.set_edge_viewport(&queue, [0., 0., 0., H as f32]);
+    assert_eq!(dark_pixels(&paint(&prepared)), 0);
 }
