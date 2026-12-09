@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-09
+
 ### Added
 
 - `cadkit-scene`: `Mesh3d::edges` holds optional edge segments of a mesh as pairs of end
@@ -822,7 +824,8 @@ Fixed during development, before this first release:
 - No automatic TKGM/CityMax building inference or receiving-system acceptance.
 - DWG R13 (AC1012) is untested; entity coverage of all readers is still growing.
 
-[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.8...HEAD
+[0.5.8]: https://github.com/TNYCL/cadkit/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/TNYCL/cadkit/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/TNYCL/cadkit/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/TNYCL/cadkit/compare/v0.5.4...v0.5.5
