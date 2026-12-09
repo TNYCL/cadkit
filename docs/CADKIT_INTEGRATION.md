@@ -38,7 +38,10 @@ interaction and UI remain host responsibilities.
 The existing `crates/cadkit-gpu/examples/render_png.rs` demonstrates the document-to-plan
 path and offscreen PNG output. It reports CPU handoffs but has no CPU renderer for them.
 For 3D rendering, supply a `MeshScene` to `MeshRenderer`;
-the document bridge does not automatically create meshes from drawing entities. The
+the document bridge does not automatically create meshes from drawing entities. Edge
+lines are opt-in per mesh (`Mesh3d::with_edges`, in model coordinates) and styled per
+prepared scene (`PreparedMeshes::set_edge_style`); the host chooses which edges matter,
+for example outlines and creases of its source geometry rather than triangle diagonals. The
 WASM viewer uses SVG and does not expose these Rust renderers.
 
 ## DGN export

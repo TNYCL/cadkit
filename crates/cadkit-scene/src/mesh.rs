@@ -21,6 +21,10 @@ pub struct Mesh3d {
     pub triangles: Vec<[u32; 3]>,
     /// Unmultiplied sRGBA color.
     pub color: [u8; 4],
+    /// Optional edge lines drawn over the faces, as pairs of end points in model units. They
+    /// need not be triangle sides: callers usually pass outline and crease edges of their
+    /// source geometry and leave out the diagonals of the triangulation. Empty by default.
+    pub edges: Vec<[[f64; 3]; 2]>,
 }
 
 impl Mesh3d {
@@ -38,7 +42,15 @@ impl Mesh3d {
             positions,
             triangles,
             color,
+            edges: Vec::new(),
         }
+    }
+
+    /// Sets [`Self::edges`].
+    #[must_use]
+    pub fn with_edges(mut self, edges: Vec<[[f64; 3]; 2]>) -> Self {
+        self.edges = edges;
+        self
     }
 }
 
@@ -69,6 +81,13 @@ impl MeshScene {
     pub fn with_complete(mut self, complete: bool) -> Self {
         self.complete = complete;
         self
+    }
+
+    /// Total number of [`Mesh3d::edges`].
+    pub fn edge_count(&self) -> usize {
+        self.meshes
+            .iter()
+            .fold(0usize, |n, mesh| n.saturating_add(mesh.edges.len()))
     }
 
     /// Total vertex and triangle counts.
@@ -211,7 +230,29 @@ mod tests {
         );
         let scene = MeshScene::new(7, vec![mesh.clone(), mesh]);
         assert_eq!(scene.counts(), (6, 2));
+        assert_eq!(scene.edge_count(), 0);
         assert!(MeshBudget::new(6, 2).fits(&scene));
         assert!(!MeshBudget::new(5, 2).fits(&scene));
+    }
+
+    #[test]
+    fn edges_are_optional_and_part_of_the_mesh() {
+        let plain = Mesh3d::new(
+            ObjectId(1),
+            GroupId(0),
+            vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]],
+            vec![[0, 1, 2]],
+            [255; 4],
+        );
+        assert!(plain.edges.is_empty());
+        let outline = vec![[[0.; 3], [1., 0., 0.]], [[0.; 3], [0., 1., 0.]]];
+        let edged = plain.clone().with_edges(outline.clone());
+        assert_eq!(edged.edges, outline);
+        // Edges take part in equality, so incremental uploads see edge-only changes.
+        assert_ne!(plain, edged);
+        let scene = MeshScene::new(1, vec![plain, edged.clone(), edged]);
+        assert_eq!(scene.edge_count(), 4);
+        // Budgets count vertices and triangles only.
+        assert_eq!(scene.counts(), (9, 3));
     }
 }

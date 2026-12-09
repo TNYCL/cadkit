@@ -6,7 +6,10 @@
 //!   rotating and recoloring a group ([`cadkit_scene::GroupStyle`]) only rewrites 64 bytes per
 //!   chunk.
 //! - [`MeshRenderer`] draws a [`cadkit_scene::MeshScene`] with an [`OrbitCamera`], depth
-//!   testing and flat lighting, with incremental mesh and camera updates.
+//!   testing and flat lighting, with incremental mesh and camera updates. Edge segments of a
+//!   mesh ([`cadkit_scene::Mesh3d::edges`]) are drawn over its faces in the same pass:
+//!   depth-tested against them, a constant width in pixels, antialiased, in one
+//!   [`EdgeStyle`].
 //! - [`render_texture`], [`render_offscreen`] and [`RenderTargetCache`] render meshes into
 //!   textures or read them back as RGBA.
 //!
@@ -25,7 +28,7 @@ mod plan;
 mod target;
 
 pub use block::block_on;
-pub use mesh::{MeshRenderer, OrbitCamera, PreparedMeshes, mesh_budget};
+pub use mesh::{EdgeStyle, MeshRenderer, OrbitCamera, PreparedMeshes, mesh_budget};
 pub use plan::{PlanRenderer, PlanTarget};
 pub use target::{
     AdapterSummary, OffscreenImage, RenderTargetCache, RenderTargetStats, RenderTextureRecycler,
@@ -55,7 +58,8 @@ pub enum GpuError {
     /// A triangle refers to a vertex the mesh does not have.
     #[error("mesh {0:?} has a triangle index out of range")]
     InvalidTriangle(cadkit_scene::ObjectId),
-    /// A vertex is outside the f32 precision budget relative to the scene origin.
+    /// A vertex or an edge end point is outside the f32 precision budget relative to the
+    /// scene origin. Edge end points are numbered after the mesh positions.
     #[error("mesh {mesh:?}: {source}")]
     Precision {
         /// The mesh.

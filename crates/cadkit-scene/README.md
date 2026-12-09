@@ -15,6 +15,8 @@ WASM-compatible; it does not create a GPU device or open a window.
   can give it one color, without re-encoding; other transforms go to the CPU path.
 - `Mesh3d` / `MeshScene`: triangle meshes in f64 world coordinates, with
   `relative_positions` for an error-checked f64 to f32 conversion against a scene origin.
+  A mesh can carry edge segments (`Mesh3d::with_edges`), such as the outline and crease
+  edges of its source geometry, for renderers that draw lines over the faces.
 
 The crate decides how to draw, not what the geometry means: the caller maps its objects to
 `ObjectId`s, chooses colors and stroke widths, tracks changes and calls `upsert` / `remove`.

@@ -6,6 +6,26 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cadkit-scene`: `Mesh3d::edges` holds optional edge segments of a mesh as pairs of end
+  points in model units (`Mesh3d::with_edges`), and `MeshScene::edge_count` counts them.
+  `Mesh3d::new` creates a mesh without edges; budgets still count vertices and triangles.
+- `cadkit-gpu`: `MeshRenderer` draws the edges of a prepared scene after its faces in the
+  same render pass and against the same depth buffer: one instanced screen-space quad per
+  segment, `LessEqual` depth test without depth writes, a constant width in pixels with one
+  pixel of antialiasing (thinner lines fade), blended premultiplied (opaque coverage on
+  color formats that cannot blend). Segments crossing the near plane are clipped. While
+  edges are drawn the faces use a depth bias (constant 2, slope 1.5) so edges on their own
+  faces neither flicker nor let hidden edges through. `EdgeStyle` sets the color, the width
+  in logical pixels and the display scale factor; `PreparedMeshes::set_edge_style`,
+  `edge_style` and `edge_count` manage it per prepared scene, `set_edge_viewport` places
+  the edges for `MeshRenderer::paint` into a pass of the caller, and `render_texture`,
+  `render_texture_cached`, `submit_texture_cached` and the offscreen helpers size them to
+  their texture. `update_meshes` rewrites the edges of changed meshes when their edge
+  counts are unchanged. A scene without edges, or with a hidden style
+  (`EdgeStyle::hidden`), is drawn with the same pipeline and pixels as before.
+
 ## [0.5.7] - 2026-12-06
 
 ### Added

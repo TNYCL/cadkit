@@ -237,6 +237,8 @@ pub async fn submit_texture_cached(
             &targets.depth.insert((size, depth)).1
         }
     };
+    // Edges are sized against this texture; the write lands before the submission below.
+    prepared.write_edge_uniform(queue, [0., 0., width as f32, height as f32]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("cadkit mesh commands"),
     });
@@ -271,7 +273,7 @@ pub async fn submit_texture_cached(
             timestamp_writes: None,
             multiview_mask: None,
         });
-        renderer.paint(&mut pass, prepared);
+        renderer.record(&mut pass, prepared, true);
     }
     let submission = queue.submit([encoder.finish()]);
     check(validation, allocation).await?;
