@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 cadkit = { path = "../crates/cadkit" }
 cadkit-certified = { path = "../crates/cadkit-certified" }
+cadkit-restore = { path = "../crates/cadkit-restore" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 cadkit-core = { path = "../crates/cadkit-core" }
 cadkit-dgn = { path = "../crates/cadkit-dgn" }
@@ -20,6 +21,13 @@ cadkit-gml = { path = "../crates/cadkit-gml" }
 
 # Own workspace root: this project is excluded from the main workspace.
 [workspace]
+
+[[bin]]
+name = "restore"
+path = "fuzz_targets/restore.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "certified"

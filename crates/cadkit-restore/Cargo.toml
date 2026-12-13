@@ -1,0 +1,24 @@
+[package]
+name = "cadkit-restore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Recover planar CAD paths after editing a certified polyline export."
+keywords = ["cad", "geometry", "nurbs", "topology", "dxf"]
+categories = ["mathematics", "graphics"]
+
+[dependencies]
+cadkit-certified.workspace = true
+robust.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

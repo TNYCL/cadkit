@@ -15,6 +15,11 @@ All notable changes are recorded here. The format follows
 - `cadkit certify` writes a separate R12 DXF and JSON witness for supported drawings.
   `cadkit verify` checks both against the source and caller-supplied limits.
   Existing `convert` and library DXF export behavior is unchanged.
+- `cadkit-restore` and `cadkit restore` recover analytic paths from edited
+  straight-edge DXF exports. Exact trace matching supports rigid placement,
+  reversal and compatible fragments. Proposed replacements are checked against
+  the complete edited scene. Preview decisions with `--dry-run` or write a new
+  R2018 DXF and optional JSON report.
 
 ## [0.5.8] - 2026-12-09
 

@@ -34,7 +34,9 @@ pub use cadkit_geom::{Bounds2, NurbsCurve, Point2};
 pub use search::certify;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-pub use verify::verify;
+pub use verify::{
+    Correspondence, DeviationReport, check_correspondence, verified_vertices, verify,
+};
 
 /// Upper bound on input points across all paths and on the total number of output edges.
 pub const MAX_EDGES: usize = 32_768;

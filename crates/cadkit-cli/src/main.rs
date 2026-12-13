@@ -13,6 +13,7 @@ use cadkit::{Color, Document, DxfVersion, Entity, EntityKind, ReadOptions, SvgOp
 use clap::{Args, Parser, Subcommand};
 
 mod certified;
+mod restore;
 
 /// Inspect and convert DWG, DGN, DXF, and CityGML 2.0 drawings.
 #[derive(Parser, Debug)]
@@ -70,6 +71,8 @@ enum Command {
     Certify(certified::Arguments),
     /// Check a source drawing, R12 DXF and geometric certificate against a precision policy.
     Verify(certified::Arguments),
+    /// Recover supported analytic paths from an edited certified DXF and audit every decision.
+    Restore(restore::Arguments),
     /// Read header metadata without decoding entity streams. Use - for stdin.
     Inspect {
         file: PathBuf,
@@ -287,6 +290,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     match &cli.command {
         Command::Certify(args) => certified::certify(cli, args)?,
         Command::Verify(args) => certified::verify(cli, args)?,
+        Command::Restore(args) => restore::run(cli, args)?,
         Command::Inspect { file, json } => {
             let options = read_options(cli);
             let summary = if file == Path::new("-") {
@@ -1234,7 +1238,7 @@ fn apply_transforms(doc: &mut Document, options: &TransformOptions) -> Result<()
 }
 
 fn completions(shell: &str) -> String {
-    let commands = "inspect info layers blocks convert certify verify dump validate-gml check-dgn repack-dgn strip-seed completions help";
+    let commands = "inspect info layers blocks convert certify verify restore dump validate-gml check-dgn repack-dgn strip-seed completions help";
     let flags = "--help --version --keep-raw --codepage --max-input-bytes --max-decompressed-bytes --max-objects --planarity-tolerance --json --warnings --max-warnings --to --output-codepage --explode-inserts --units --layer --kind --model --dxf-version --width --pretty --seed --clear-seed-model --crs --lod --preserve-invalid-geometry --gml-metadata-only --tkgm-profile --keep-controls --keep-raster-template --drop-cell-definitions --model-name --timestamp-ms --application --report --certificate --max-error --max-crossing-shift --grid --refinements";
     match shell {
         "bash" => format!(

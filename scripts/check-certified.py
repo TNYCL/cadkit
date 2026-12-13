@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check synthetic rational quadratic crossings against a high-precision analytic solution."""
+"""Check certified exports and restored DXF crossings against high-precision analytic roots."""
 
 from __future__ import annotations
 
@@ -90,6 +90,79 @@ def grid_crossing(proof: dict, event: dict) -> Point:
     return a[0] + t * u[0], a[1] + t * u[1]
 
 
+def rotated_edit(proof: dict) -> str:
+    # Izgara izlerini döndür, eğrilerin yarısını ters çevir ve nesne sırasını değiştir.
+    entities = []
+    for i, path in enumerate(proof["paths"]):
+        points = [(-y * proof["grid"], x * proof["grid"]) for x, y in path["vertices"]]
+        if i % 2:
+            (x, y), (u, v) = points
+            entities.append(f"0\nLINE\n8\n0\n10\n{x}\n20\n{y}\n11\n{u}\n21\n{v}\n")
+        else:
+            if i % 4 == 0:
+                points.reverse()
+            entities.append(
+                f"0\nLWPOLYLINE\n8\n0\n90\n{len(points)}\n70\n0\n"
+                + "".join(f"10\n{x}\n20\n{y}\n" for x, y in points)
+            )
+    header = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    return header + "".join(reversed(entities)) + "0\nENDSEC\n0\nEOF\n"
+
+
+def operands(path: Path) -> list[dict[int, list[D]]]:
+    # Çıktının gerçek ASCII gruplarını cadkit okuyucusundan bağımsız çöz.
+    lines = path.read_text(encoding="ascii").splitlines()
+    result = []
+    active = False
+    for code, value in zip(lines[::2], lines[1::2], strict=True):
+        tag = int(code)
+        if tag == 0:
+            active = value.strip() in ("SPLINE", "LINE")
+            if active:
+                result.append({})
+        elif active and tag in (10, 11, 20, 21, 40, 41, 71):
+            result[-1].setdefault(tag, []).append(D(float(value)))
+    return result
+
+
+def check_restoration(binary: Path, source: Path, witness: Path, proof: dict,
+                      expected: list[Point]) -> None:
+    edited, restored = source.with_name("edited.dxf"), source.with_name("restored.dxf")
+    edited.write_text(rotated_edit(proof), encoding="ascii")
+    report = json.loads(subprocess.check_output([
+        binary, "restore", edited, "--source", source, "--certificate", witness,
+        "--max-crossing-shift", str(LIMIT), "--output", restored,
+    ]))
+    if report["recovered"] != 2 * COUNT or report["scene"]["crossings"] != len(expected):
+        raise ValueError(f"unexpected restoration count {report['recovered']}")
+    original = operands(source)
+    actual = list(reversed(operands(restored)))
+    if len(actual) != 2 * COUNT:
+        raise ValueError("unexpected output entity count")
+    for i in range(COUNT):
+        spline, line = actual[2 * i:2 * i + 2]
+        controls = list(zip(spline[10], spline[20], strict=True))
+        if spline[71] != [2] or spline[41][::2] != [1, 1] or len(controls) != 3:
+            raise ValueError(f"unexpected rational quadratic {i}")
+        start, end = (line[10][0], line[20][0]), (line[11][0], line[21][0])
+        before, guide = original[2 * i:2 * i + 2]
+        reference = [(-y, x) for x, y in zip(before[10], before[20], strict=True)]
+        if i % 2 == 0:
+            reference.reverse()
+        if controls != reference or spline[41] != before[41]:
+            raise ValueError(f"restored control or weight mismatch at pair {i}")
+        if start != (-guide[20][0], guide[10][0]) or end != (-guide[21][0], guide[11][0]):
+            raise ValueError(f"restored line mismatch at pair {i}")
+        # Ters parametrizasyondaki işlemlerin sırasını eşitle. Son basamağı da karşılaştır.
+        if i % 2 == 0:
+            controls.reverse()
+        found = roots(controls, spline[41][1], start, end)
+        for (x, y), point in zip(expected[2 * i:2 * i + 2], found, strict=True):
+            if point != (-y, x):
+                raise ValueError(f"restored crossing mismatch at pair {i}: {subtract(point, (-y, x))}")
+    print(f"Checked {COUNT} restored splines and {len(expected)} rotated crossings")
+
+
 def check(binary: Path, folder: Path) -> None:
     source, output, witness = folder / "input.dxf", folder / "out.dxf", folder / "proof.json"
     dxf, expected = drawing()
@@ -117,6 +190,7 @@ def check(binary: Path, folder: Path) -> None:
             raise ValueError(f"invalid displacement bound at crossing {i}")
         peak = max(peak, shift)
     print(f"Checked {len(expected)} crossings, grid {proof['grid']}, largest measured shift {peak:.8f}")
+    check_restoration(binary, source, witness, proof, expected)
 
 
 if __name__ == "__main__":

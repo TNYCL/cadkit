@@ -21,6 +21,12 @@ pub(super) struct Arguments {
     /// JSON proof file. Contains a copy of the source geometry.
     #[arg(long, value_name = "FILE")]
     certificate: PathBuf,
+    #[command(flatten)]
+    precision: Precision,
+}
+
+#[derive(Args, Debug)]
+pub(super) struct Precision {
     /// Maximum Euclidean deviation in drawing units.
     #[arg(long, default_value = "0.01", value_parser = parse_tolerance)]
     max_error: f64,
@@ -35,6 +41,17 @@ pub(super) struct Arguments {
     refinements: u8,
 }
 
+impl Precision {
+    pub(super) fn policy(&self) -> Options {
+        Options {
+            max_error: self.max_error,
+            max_crossing_shift: self.max_crossing_shift,
+            grid: self.grid,
+            refinements: self.refinements,
+        }
+    }
+}
+
 impl Arguments {
     fn policy(&self) -> Result<Options, CliError> {
         if self.output == Path::new("-")
@@ -45,12 +62,7 @@ impl Arguments {
                 "supply distinct R12 DXF and certificate file paths".into(),
             ));
         }
-        Ok(Options {
-            max_error: self.max_error,
-            max_crossing_shift: self.max_crossing_shift,
-            grid: self.grid,
-            refinements: self.refinements,
-        })
+        Ok(self.precision.policy())
     }
 }
 
@@ -145,7 +157,15 @@ fn path(entity: &Entity, remaining: &mut usize) -> Result<Curve, CliError> {
     }
 }
 
-fn curves(doc: &Document, output: bool) -> Result<Vec<Curve>, CliError> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Profile {
+    Source,
+    Export,
+    Edited,
+    Restored,
+}
+
+pub(super) fn curves(doc: &Document, profile: Profile) -> Result<Vec<Curve>, CliError> {
     if !doc.warnings.is_empty()
         || doc
             .blocks
@@ -157,19 +177,32 @@ fn curves(doc: &Document, output: bool) -> Result<Vec<Curve>, CliError> {
         ));
     }
     if !matches!(doc.source.format, Format::Dwg | Format::Dxf)
-        || (output && (doc.source.format != Format::Dxf || doc.source.version != "AC1009"))
+        || (profile == Profile::Export
+            && (doc.source.format != Format::Dxf || doc.source.version != "AC1009"))
     {
         return Err(rejected("expected a DWG/DXF source and an R12 DXF result"));
     }
+    if matches!(profile, Profile::Edited | Profile::Restored)
+        && (doc.source.format != Format::Dxf
+            || (profile == Profile::Restored && doc.source.version != "AC1032"))
+    {
+        return Err(rejected("expected DXF edits and R2018 DXF restoration"));
+    }
     let mut models = doc.models.iter().filter(|m| !m.entities.is_empty());
-    let model = models.next().ok_or_else(|| rejected("empty drawing"))?;
+    let Some(model) = models.next() else {
+        return if matches!(profile, Profile::Edited | Profile::Restored) {
+            Ok(Vec::new())
+        } else {
+            Err(rejected("empty drawing"))
+        };
+    };
     if model.kind != ModelKind::Model || models.next().is_some() || model.entities.len() > MAX_PATHS
     {
         return Err(rejected(
             "expected a single populated model within the path limit",
         ));
     }
-    let mut remaining = if output {
+    let mut remaining = if profile != Profile::Source {
         MAX_EDGES + MAX_PATHS
     } else {
         MAX_EDGES
@@ -182,7 +215,7 @@ fn curves(doc: &Document, output: bool) -> Result<Vec<Curve>, CliError> {
 }
 
 fn vertices(doc: &Document) -> Result<Vec<Vec<Point2>>, CliError> {
-    curves(doc, true)?
+    curves(doc, Profile::Export)?
         .into_iter()
         .map(|curve| match curve {
             Curve::Line(p) => Ok(p.to_vec()),
@@ -221,29 +254,43 @@ fn report(proof: &Certificate) -> Result<(), CliError> {
     }))
 }
 
-fn write_pair(args: &Arguments, dxf: &[u8], proof: &[u8]) -> Result<(), CliError> {
-    let mut output = File::create_new(&args.output).map_err(|e| failure(&args.output, &e))?;
-    let mut certificate = match File::create_new(&args.certificate) {
+pub(super) fn write_new(
+    path: &Path,
+    dxf: &[u8],
+    sidecar: Option<(&Path, &[u8])>,
+) -> Result<(), CliError> {
+    let mut output = File::create_new(path).map_err(|e| failure(path, &e))?;
+    let mut extra = match sidecar
+        .map(|(p, data)| {
+            File::create_new(p)
+                .map(|file| (file, p, data))
+                .map_err(|e| failure(p, &e))
+        })
+        .transpose()
+    {
         Ok(file) => file,
         Err(e) => {
             drop(output);
-            let _ = std::fs::remove_file(&args.output);
-            return Err(failure(&args.certificate, &e));
+            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
     };
     let result = output
         .write_all(dxf)
-        .map_err(|e| failure(&args.output, &e))
+        .map_err(|e| failure(path, &e))
         .and_then(|()| {
-            certificate
-                .write_all(proof)
-                .map_err(|e| failure(&args.certificate, &e))
+            if let Some((file, p, data)) = &mut extra {
+                file.write_all(data).map_err(|e| failure(p, &e))?;
+            }
+            Ok(())
         });
     if result.is_err() {
         drop(output);
-        drop(certificate);
-        let _ = std::fs::remove_file(&args.output);
-        let _ = std::fs::remove_file(&args.certificate);
+        let _ = std::fs::remove_file(path);
+        if let Some((file, p, _)) = extra {
+            drop(file);
+            let _ = std::fs::remove_file(p);
+        }
     }
     result
 }
@@ -251,7 +298,7 @@ fn write_pair(args: &Arguments, dxf: &[u8], proof: &[u8]) -> Result<(), CliError
 pub(super) fn certify(cli: &Cli, args: &Arguments) -> Result<(), CliError> {
     let policy = args.policy()?;
     let mut doc = load(cli, &args.input)?;
-    let source = curves(&doc, false)?;
+    let source = curves(&doc, Profile::Source)?;
     let result = cadkit_certified::certify(&source, policy).map_err(rejected)?;
     replace_paths(&mut doc, &result.polylines)?;
     let options = cadkit::dxf::WriteOptions::new(DxfVersion::R12);
@@ -265,17 +312,21 @@ pub(super) fn certify(cli: &Cli, args: &Arguments) -> Result<(), CliError> {
     let decoded = cadkit::read_with(&bytes, &limits).map_err(rejected)?;
     let proof = serde_json::from_slice(&json).map_err(rejected)?;
     cadkit_certified::verify(&source, &vertices(&decoded)?, &proof, policy).map_err(rejected)?;
-    write_pair(args, &bytes, &json)?;
+    write_new(&args.output, &bytes, Some((&args.certificate, &json)))?;
     report(&proof)
+}
+
+pub(super) fn read_proof(cli: &Cli, path: &Path) -> Result<Certificate, CliError> {
+    let limit = MAX_PROOF_BYTES.min(read_options(cli).limits.max_input_bytes);
+    let bytes = load_bytes(path, limit)?;
+    serde_json::from_slice(&bytes).map_err(rejected)
 }
 
 pub(super) fn verify(cli: &Cli, args: &Arguments) -> Result<(), CliError> {
     let policy = args.policy()?;
-    let source = curves(&load(cli, &args.input)?, false)?;
+    let source = curves(&load(cli, &args.input)?, Profile::Source)?;
     let output = vertices(&load(cli, &args.output)?)?;
-    let limit = MAX_PROOF_BYTES.min(read_options(cli).limits.max_input_bytes);
-    let bytes = load_bytes(&args.certificate, limit)?;
-    let proof = serde_json::from_slice(&bytes).map_err(rejected)?;
+    let proof = read_proof(cli, &args.certificate)?;
     cadkit_certified::verify(&source, &output, &proof, policy).map_err(rejected)?;
     report(&proof)
 }

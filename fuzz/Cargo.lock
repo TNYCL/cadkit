@@ -88,6 +88,7 @@ dependencies = [
  "cadkit-dwg",
  "cadkit-dxf",
  "cadkit-gml",
+ "cadkit-restore",
  "libfuzzer-sys",
  "serde_json",
 ]
@@ -110,6 +111,16 @@ dependencies = [
  "quick-xml",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cadkit-restore"
+version = "0.5.8"
+dependencies = [
+ "cadkit-certified",
+ "robust",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

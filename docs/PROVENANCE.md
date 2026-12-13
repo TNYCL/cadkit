@@ -201,3 +201,14 @@ implemented in this repository with synthetic inputs. The CLI reuses the existin
 document readers and DXF writer. No external CAD source, SDK, drawing or new third-party
 dependency was used for the implementation. The [crate guide](../crates/cadkit-certified/README.md)
 records the mathematical argument and its limits.
+
+## Analytic recovery after edits
+
+`cadkit-restore` uses this repository's certificate replay, interval checks and
+existing DXF adapters. The workspace's pure Rust `robust` dependency provides the
+orientation predicate for exact forward collinear subdivisions. Placement search,
+path assignment, span reversal and scene checks were developed here using synthetic
+paths. The independent ASCII DXF check in `scripts/check-certified.py` uses the
+Python standard library. No external drawing, vendor SDK or external CAD implementation
+was used. The [restoration guide](../crates/cadkit-restore/README.md) records the
+supported transformations and conservative fallback rules.

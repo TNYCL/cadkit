@@ -51,6 +51,7 @@ format knowledge is recorded in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 | Use a format directly | [`cadkit-dwg`](https://crates.io/crates/cadkit-dwg), [`cadkit-dgn`](https://crates.io/crates/cadkit-dgn), [`cadkit-dxf`](https://crates.io/crates/cadkit-dxf), [`cadkit-gml`](https://crates.io/crates/cadkit-gml) | Readers and supported writers; see the matrix below |
 | Compute geometry independently | [`cadkit-geom`](https://crates.io/crates/cadkit-geom) | Analytic curves, polygon booleans, trim/offset, calibration and supported NURBS operations |
 | Verify planar curve conversion | [`cadkit-certified`](crates/cadkit-certified/README.md) | Grid selection, bounded deviation and replayable crossing proofs |
+| Recover curves after editing an export | [`cadkit-restore`](crates/cadkit-restore/README.md) | Exact trace matching, selective recovery and checks against the edited drawing |
 | Prepare scene data without a GPU | [`cadkit-scene`](https://crates.io/crates/cadkit-scene) | Chunked 2D plans, precision budgets, CPU handoff and f64 triangle meshes |
 | Draw with a GPU | [`cadkit-gpu`](https://crates.io/crates/cadkit-gpu) | `wgpu` 30 plan/mesh renderers, cameras, render targets and readback |
 | Integrate through another interface | CLI, Python, WebAssembly, C/C++ | File I/O and documented document operations; see [Install](#install) |
@@ -58,7 +59,7 @@ format knowledge is recorded in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 The `cadkit` facade and format crates do not depend on `cadkit-scene` or `cadkit-gpu`.
 Choose the geometry and rendering crates separately in Rust. Python, JavaScript and C/C++
 expose the APIs in their own guides; they do not expose the standalone `cadkit-geom`,
-`cadkit-certified`, `cadkit-scene` or `cadkit-gpu` APIs. The host application supplies its UI, editing tools
+`cadkit-certified`, `cadkit-restore`, `cadkit-scene` or `cadkit-gpu` APIs. The host application supplies its UI, editing tools
 and domain rules.
 
 ## Format support
@@ -173,6 +174,23 @@ cadkit verify source.dxf rounded.dxf --certificate proof.json --max-crossing-shi
 
 The proof includes the source geometry. Read the [supported profile and proof rules](crates/cadkit-certified/README.md)
 before sharing it. These commands leave ordinary `cadkit convert` unchanged.
+
+## Recover curves after editing
+
+Keep the original and proof when sending a chordal R12 export to an editor. With
+the same precision arguments, preview which paths can recover their original
+analytic form and which edits will be kept.
+
+```sh
+cadkit restore edited.dxf --source source.dxf --certificate proof.json --max-crossing-shift 0.01 --dry-run
+cadkit restore edited.dxf --source source.dxf --certificate proof.json --max-crossing-shift 0.01 \
+    --output restored.dxf --report decisions.json
+```
+
+[`cadkit-restore`](crates/cadkit-restore/README.md) matches entire traces, including
+supported rigid movements, reversed paths and compatible fragments. It checks
+replacements against the complete edited scene before writing a new R2018 DXF.
+Ambiguous or unproven paths stay as edited. A geometric match cannot prove edit history.
 
 ## Rendering (`cadkit-scene`, `cadkit-gpu`)
 

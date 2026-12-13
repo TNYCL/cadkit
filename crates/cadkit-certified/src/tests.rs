@@ -467,3 +467,79 @@ fn truncated_and_mutated_json_witnesses_are_safe_to_replay() {
         json[index] ^= flip;
     }
 }
+
+#[test]
+fn reconstructed_grid_requires_verified_operands_and_bounded_counts() {
+    let source = arch(0.25, 0.75, 2.);
+    let result = checked(&source, POLICY);
+    let mut proof = result.certificate.clone();
+    assert_eq!(
+        verified_vertices(&source, &proof, POLICY).unwrap(),
+        result.polylines
+    );
+    proof.crossings.clear();
+    assert!(verified_vertices(&source, &proof, POLICY).is_err());
+    proof = result.certificate.clone();
+    proof.paths[0].vertices.pop();
+    assert!(verified_vertices(&source, &proof, POLICY).is_err());
+    proof.paths[0].ends = vec![SPAN_END; MAX_EDGES + 1];
+    assert_eq!(
+        verified_vertices(&source, &proof, POLICY),
+        Err(Error::Limit("edges"))
+    );
+    proof = result.certificate;
+    proof.paths[0].vertices[0][0] = i64::MAX;
+    assert_eq!(
+        verified_vertices(&source, &proof, POLICY),
+        Err(Error::Numeric)
+    );
+}
+
+#[test]
+fn arbitrary_frame_correspondence_rechecks_each_claim() {
+    let source = [
+        Curve::Line([P(0., 0.), P(4., 0.)]),
+        Curve::Line([P(2., -1.), P(2., 1.)]),
+    ];
+    let horizontal = [P(0., 0.0045), P(4., 0.0045)];
+    let vertical = [P(2., -1.), P(2., 1.)];
+    let mut targets = [
+        Correspondence {
+            vertices: &horizontal,
+            ends: &[SPAN_END],
+        },
+        Correspondence {
+            vertices: &vertical,
+            ends: &[SPAN_END],
+        },
+    ];
+    let report = check_correspondence(&source, &targets, 0.01, Some(0.01)).unwrap();
+    assert!(report.error_bound >= 0.0045);
+    assert_eq!(report.crossings.len(), 1);
+    assert!(matches!(
+        check_correspondence(&source, &targets, 0.01, Some(0.001)),
+        Err(Error::CrossingShift(..))
+    ));
+    assert!(matches!(
+        check_correspondence(&source, &targets, 0.001, None),
+        Err(Error::Deviation(_))
+    ));
+    assert_eq!(
+        check_correspondence(&source, &targets, f64::NAN, None),
+        Err(Error::InvalidPolicy)
+    );
+    assert_eq!(
+        check_correspondence(&source, &targets, 1., Some(0.)),
+        Err(Error::InvalidPolicy)
+    );
+    assert!(check_correspondence(&source, &targets[..1], 1., None).is_err());
+    targets[0].ends = &[SPAN_END - 1];
+    assert!(check_correspondence(&source, &targets, 1., None).is_err());
+    targets[0].ends = &[SPAN_END];
+    let invalid = [P(0., 0.), P(4., f64::INFINITY)];
+    targets[0].vertices = &invalid;
+    assert_eq!(
+        check_correspondence(&source, &targets, 1., None),
+        Err(Error::Numeric)
+    );
+}
