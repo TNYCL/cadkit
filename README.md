@@ -50,6 +50,7 @@ format knowledge is recorded in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 | Work with drawing data | [`cadkit-core`](https://crates.io/crates/cadkit-core) | Documents, layers, blocks, entities, transforms, units, traversal, limits, JSON and SVG |
 | Use a format directly | [`cadkit-dwg`](https://crates.io/crates/cadkit-dwg), [`cadkit-dgn`](https://crates.io/crates/cadkit-dgn), [`cadkit-dxf`](https://crates.io/crates/cadkit-dxf), [`cadkit-gml`](https://crates.io/crates/cadkit-gml) | Readers and supported writers; see the matrix below |
 | Compute geometry independently | [`cadkit-geom`](https://crates.io/crates/cadkit-geom) | Analytic curves, polygon booleans, trim/offset, calibration and supported NURBS operations |
+| Verify planar curve conversion | [`cadkit-certified`](crates/cadkit-certified/README.md) | Grid selection, bounded deviation and replayable crossing proofs |
 | Prepare scene data without a GPU | [`cadkit-scene`](https://crates.io/crates/cadkit-scene) | Chunked 2D plans, precision budgets, CPU handoff and f64 triangle meshes |
 | Draw with a GPU | [`cadkit-gpu`](https://crates.io/crates/cadkit-gpu) | `wgpu` 30 plan/mesh renderers, cameras, render targets and readback |
 | Integrate through another interface | CLI, Python, WebAssembly, C/C++ | File I/O and documented document operations; see [Install](#install) |
@@ -57,7 +58,7 @@ format knowledge is recorded in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 The `cadkit` facade and format crates do not depend on `cadkit-scene` or `cadkit-gpu`.
 Choose the geometry and rendering crates separately in Rust. Python, JavaScript and C/C++
 expose the APIs in their own guides; they do not expose the standalone `cadkit-geom`,
-`cadkit-scene` or `cadkit-gpu` APIs. The host application supplies its UI, editing tools
+`cadkit-certified`, `cadkit-scene` or `cadkit-gpu` APIs. The host application supplies its UI, editing tools
 and domain rules.
 
 ## Format support
@@ -157,6 +158,21 @@ assert_eq!(shifted.start, Point2::new(0.0, 1.0)); // Positive offset is left.
 NURBS support is limited to the documented degree 1-3, positive-weight, open clamped
 profile. Polygon booleans use linear rings; curved and mesh booleans are unsupported.
 See [supported profiles, error budgets and limits](docs/geom/NOTES.md).
+
+## Certified planar conversion
+
+`cadkit-certified` checks how far a polyline can move from a line, a straight polyline or
+an open clamped spline when rounding vertices to a grid. It also checks connectivity and
+directed crossings. Near tangencies, a small curve error can move a crossing much further.
+Use `--max-crossing-shift` to bound that movement separately.
+
+```sh
+cadkit certify source.dxf rounded.dxf --certificate proof.json --max-crossing-shift 0.01
+cadkit verify source.dxf rounded.dxf --certificate proof.json --max-crossing-shift 0.01
+```
+
+The proof includes the source geometry. Read the [supported profile and proof rules](crates/cadkit-certified/README.md)
+before sharing it. These commands leave ordinary `cadkit convert` unchanged.
 
 ## Rendering (`cadkit-scene`, `cadkit-gpu`)
 

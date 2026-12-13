@@ -33,6 +33,15 @@ The facade and format crates do not depend on the scene or GPU crates; reading a
 format must not pull in a GPU runtime. Geometry coordinates and tolerances belong to
 the caller; see [geometry contracts](geom/NOTES.md).
 
+`cadkit-certified` depends on `cadkit-geom` for planar types and spline validation,
+plus serde and thiserror. It exposes two paths through the same proof checker. The
+producer searches for and checks a partition and a grid rounding. Replay reconstructs
+the partition from the supplied operands and checks the actual output vertices without
+running that search. [Certificate rules and limits](../crates/cadkit-certified/README.md)
+describe the interval, incidence and crossing tests. The CLI owns the adapter from a
+decoded drawing to these paths and re-reads R12 output before writing. No format crate
+or facade depends on the certification crate.
+
 ## Scene and rendering
 
 ```text
@@ -176,7 +185,8 @@ options the output is unchanged.
 
 ## Bindings
 
-- **cadkit-cli**: `inspect`, `info`, `layers`, `blocks`, `dump`, `convert` (JSON, SVG, DXF,
+- **cadkit-cli**: `inspect`, `info`, `layers`, `blocks`, `dump`, `certify` and `verify`
+  (planar R12 conversion with a JSON witness), `convert` (JSON, SVG, DXF,
   seed-based DGN, CityGML), `validate-gml`, `check-dgn` (the `StructureReport` as JSON, exit 1
   on warnings), `repack-dgn`, `strip-seed` (`StripSeedOptions` as flags, `--report`) and
   `completions`.

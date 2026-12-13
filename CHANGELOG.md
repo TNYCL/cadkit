@@ -6,6 +6,16 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cadkit-certified` searches decimal grids for planar lines, polylines and clamped
+  rational splines of degrees 1–3. Replay checks the complete span cover, two-sided
+  distance bound, shared endpoints, transverse crossings, their order and optional
+  displacement limit. Unresolved geometry returns an error.
+- `cadkit certify` writes a separate R12 DXF and JSON witness for supported drawings.
+  `cadkit verify` checks both against the source and caller-supplied limits.
+  Existing `convert` and library DXF export behavior is unchanged.
+
 ## [0.5.8] - 2026-12-09
 
 ### Added

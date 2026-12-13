@@ -20,6 +20,8 @@ cadkit blocks plan.dxf --json
 cadkit layers plan.dxf
 cadkit convert plan.dxf plan.svg --width 1200
 cadkit convert plan.dxf plan.json --pretty
+cadkit certify source.dxf rounded.dxf --certificate proof.json --max-crossing-shift 0.01
+cadkit verify source.dxf rounded.dxf --certificate proof.json --max-crossing-shift 0.01
 cadkit convert plan.dxf plan.dgn --seed blank.dgn
 cadkit convert surfaces.dxf model.gml --crs "YOUR_EXPLICIT_CRS" --lod 1
 cadkit validate-gml model.gml
@@ -29,6 +31,20 @@ cadkit convert plan.dxf - --to dxf --dxf-version r2000 --output-codepage DOS857 
 cadkit convert - plan.svg --explode-inserts --units meter --layer WALLS < plan.dxf
 cadkit completions bash > cadkit.bash
 ```
+
+`certify` creates new R12 DXF and JSON files after re-reading and checking their bytes.
+Use a DWG or DXF with one populated model, no reader warnings, no block geometry and
+only planar XY lines, straight zero-width polylines or open clamped degree 1–3 splines
+with explicit controls. It rejects unresolved contacts, including overlaps and tangencies.
+`verify` checks the ordered paths against the source and the supplied precision policy.
+Both commands print a JSON summary and exit 1 on failed certification.
+
+Use the same options on both commands. `--max-error` and `--grid` default to 0.01 drawing
+units. `--refinements` defaults to 3 additional decimal places. Every path, including a
+line, may move within the bound. `--max-crossing-shift` adds an independent displacement
+limit for every crossing. Without it, only crossing incidence, sign and order are required.
+**The JSON file contains the source coordinates.** The proof covers decoded geometry only.
+See [proof rules and limits](https://github.com/TNYCL/cadkit/blob/main/crates/cadkit-certified/README.md).
 
 `check-dgn` prints the structural report of a DGN V8 file (`cadkit_dgn::check_structure`)
 as JSON and exits 1 when it holds warnings; it reports the container and pages, not

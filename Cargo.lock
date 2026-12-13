@@ -173,10 +173,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadkit-certified"
+version = "0.5.8"
+dependencies = [
+ "cadkit-geom",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "cadkit-cli"
 version = "0.5.8"
 dependencies = [
  "cadkit",
+ "cadkit-certified",
  "clap",
  "serde_json",
 ]

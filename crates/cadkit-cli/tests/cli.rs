@@ -633,3 +633,120 @@ fn check_dgn_prints_the_structure_report() {
     assert_eq!(report["irregular_free_entries"], 0);
     assert_eq!(report["storages"], report["top_down_trees"]);
 }
+
+const COMPRESSED_SPLINE: &str = concat!(
+    "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+    "0\nSPLINE\n8\nARCH\n70\n8\n71\n2\n72\n10\n73\n7\n74\n0\n",
+    "40\n0\n40\n0\n40\n0\n40\n0.00390625\n40\n0.00390625\n40\n0.0078125\n40\n0.0078125\n",
+    "40\n1\n40\n1\n40\n1\n10\n0\n20\n0\n10\n20\n20\n0\n10\n40\n20\n0\n10\n50\n20\n6\n",
+    "10\n60\n20\n0\n10\n80\n20\n0\n10\n100\n20\n0\n",
+    "0\nLINE\n8\nCUT\n10\n0\n20\n2.995\n11\n100\n21\n2.995\n0\nENDSEC\n0\nEOF\n"
+);
+
+#[test]
+fn certified_r12_round_trip_and_independent_replay() {
+    let dir = temp_dir("certified-roundtrip");
+    let input = dir.join("source.dxf");
+    let output = dir.join("result.dxf");
+    let proof = dir.join("proof.json");
+    std::fs::write(&input, COMPRESSED_SPLINE).expect("synthetic spline");
+    let run = |command: &str| {
+        cadkit(&[
+            command,
+            input.to_str().expect("input"),
+            output.to_str().expect("output"),
+            "--certificate",
+            proof.to_str().expect("certificate"),
+            "--max-crossing-shift",
+            "0.01",
+        ])
+    };
+    let result = run("certify");
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("report");
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["crossings"], 2);
+    assert!(report["crossing_shift_bound"].as_f64().expect("shift") <= 0.01);
+    assert!(report["error_bound"].as_f64().expect("deviation") <= 0.01);
+    let replay = run("verify");
+    assert!(replay.status.success(), "{}", text(&replay.stderr));
+    assert_eq!(replay.stdout, result.stdout);
+
+    let bytes = std::fs::read(&output).expect("R12 drawing");
+    let doc = cadkit::read(&bytes).expect("read R12");
+    assert_eq!(doc.source.version, "AC1009");
+    let entities = &doc.models[0].entities;
+    let cadkit::EntityKind::Polyline { vertices, .. } = &entities[0].kind else {
+        panic!("expected a polyline");
+    };
+    let cadkit::EntityKind::Line { start, end } = &entities[1].kind else {
+        panic!("expected the finite guide line");
+    };
+    assert_eq!(start.y, end.y);
+    let actual_crossings = vertices
+        .windows(2)
+        .filter(|pair| {
+            let (a, b) = (pair[0].position, pair[1].position);
+            (a.y - start.y) * (b.y - start.y) < 0. && a.x >= start.x && b.x <= end.x
+        })
+        .count();
+    assert_eq!(actual_crossings, 2);
+
+    let changed = COMPRESSED_SPLINE.replace("2.995", "2.996");
+    std::fs::write(&input, changed).expect("alter source");
+    assert_eq!(run("verify").status.code(), Some(1));
+    std::fs::write(&input, COMPRESSED_SPLINE).expect("restore source");
+    let mut altered = doc;
+    altered.models[0].entities.pop();
+    std::fs::write(
+        &output,
+        cadkit::to_dxf(&altered, cadkit::DxfVersion::R12).expect("alter DXF"),
+    )
+    .expect("write DXF");
+    assert_eq!(run("verify").status.code(), Some(1));
+    std::fs::write(&output, bytes).expect("restore DXF");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&proof).expect("read proof")).expect("parse proof");
+    json["crossings"] = serde_json::json!([]);
+    std::fs::write(&proof, json.to_string()).expect("alter proof");
+    assert_eq!(run("verify").status.code(), Some(1));
+    std::fs::write(&proof, "{").expect("truncate proof");
+    assert_eq!(run("verify").status.code(), Some(1));
+    std::fs::remove_dir_all(dir).expect("remove test files");
+}
+
+#[test]
+fn certification_refuses_unsupported_geometry_and_existing_files() {
+    let dir = temp_dir("certified-reject");
+    let input = dir.join("source.dxf");
+    let output = dir.join("result.dxf");
+    let proof = dir.join("proof.json");
+    let run = || {
+        cadkit(&[
+            "certify",
+            input.to_str().expect("input"),
+            output.to_str().expect("output"),
+            "--certificate",
+            proof.to_str().expect("proof"),
+        ])
+    };
+    for source in [
+        COMPRESSED_SPLINE.replace("2.995", "3"),
+        DXF.replace("30\n0.0", "30\n3.0"),
+        DXF.replace("0\nENDSEC", "0\nCIRCLE\n10\n2\n20\n3\n40\n1\n0\nENDSEC"),
+    ] {
+        std::fs::write(&input, source).expect("unsupported input");
+        assert_eq!(run().status.code(), Some(1));
+        assert!(!output.exists() && !proof.exists());
+    }
+    std::fs::write(&input, DXF).expect("line");
+    std::fs::write(&proof, "keep").expect("existing proof");
+    assert_eq!(run().status.code(), Some(1));
+    assert_eq!(std::fs::read(&proof).expect("proof"), b"keep");
+    assert!(!output.exists());
+    std::fs::write(&output, "keep drawing").expect("existing drawing");
+    assert_eq!(run().status.code(), Some(1));
+    assert_eq!(std::fs::read(&output).expect("drawing"), b"keep drawing");
+    assert_eq!(std::fs::read(&input).expect("source"), DXF.as_bytes());
+    std::fs::remove_dir_all(dir).expect("remove test files");
+}
