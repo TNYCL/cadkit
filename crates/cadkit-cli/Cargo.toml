@@ -20,7 +20,8 @@ doc = false
 
 [dependencies]
 cadkit.workspace = true
-serde_json.workspace = true
+cadkit-certified.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 clap = { version = "4", features = ["derive"] }
 
 [lints]

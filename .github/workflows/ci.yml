@@ -120,9 +120,10 @@ jobs:
       # 0.5.x only adds: a breaking change fails here unless the minor version is raised.
       # Bindings are not Rust libraries on crates.io; cadkit-scene and cadkit-gpu join the
       # check once 0.5.0 has published a baseline for them.
+      # cadkit-certified için ilk crates.io yayını henüz yapılmadı.
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
-          exclude: cadkit-py,cadkit-wasm,cadkit-capi,cadkit-cli,cadkit-scene,cadkit-gpu
+          exclude: cadkit-py,cadkit-wasm,cadkit-capi,cadkit-cli,cadkit-scene,cadkit-gpu,cadkit-certified
 
   gpu:
     name: GPU render (lavapipe)
@@ -160,7 +161,7 @@ jobs:
           echo "wasm-bindgen $version"
           cargo install wasm-bindgen-cli --version "$version" --locked
       # The scene crate stays GPU-free and WASM-compatible.
-      - run: cargo check --locked -p cadkit-scene --target wasm32-unknown-unknown
+      - run: cargo check --locked -p cadkit-scene -p cadkit-certified --target wasm32-unknown-unknown
       # --check-size fails when the web module exceeds build.py's SIZE_BUDGET.
       - name: Build (crates/cadkit-wasm/build.py calls the build lock itself)
         run: python crates/cadkit-wasm/build.py --check-size
@@ -251,7 +252,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [read_any, dgn, dgn_write, gml, dwg, dxf, dxf_roundtrip, svg]
+        target: [read_any, dgn, dgn_write, gml, dwg, dxf, dxf_roundtrip, svg, certified]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

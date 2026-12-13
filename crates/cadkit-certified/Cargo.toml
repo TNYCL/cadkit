@@ -1,0 +1,23 @@
+[package]
+name = "cadkit-certified"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Quantize planar CAD curves to polylines with replayable error and crossing certificates."
+keywords = ["cad", "geometry", "nurbs", "quantization", "topology"]
+categories = ["mathematics", "graphics"]
+
+[dependencies]
+cadkit-geom.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

@@ -12,6 +12,8 @@ use std::process::ExitCode;
 use cadkit::{Color, Document, DxfVersion, Entity, EntityKind, ReadOptions, SvgOptions};
 use clap::{Args, Parser, Subcommand};
 
+mod certified;
+
 /// Inspect and convert DWG, DGN, DXF, and CityGML 2.0 drawings.
 #[derive(Parser, Debug)]
 #[command(name = "cadkit", version, about, long_about = None)]
@@ -64,6 +66,10 @@ struct TransformOptions {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Write a grid-constrained R12 DXF and replayable proof for supported planar paths.
+    Certify(certified::Arguments),
+    /// Check a source drawing, R12 DXF and geometric certificate against a precision policy.
+    Verify(certified::Arguments),
     /// Read header metadata without decoding entity streams. Use - for stdin.
     Inspect {
         file: PathBuf,
@@ -279,6 +285,8 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> Result<(), CliError> {
     match &cli.command {
+        Command::Certify(args) => certified::certify(cli, args)?,
+        Command::Verify(args) => certified::verify(cli, args)?,
         Command::Inspect { file, json } => {
             let options = read_options(cli);
             let summary = if file == Path::new("-") {
@@ -1226,8 +1234,8 @@ fn apply_transforms(doc: &mut Document, options: &TransformOptions) -> Result<()
 }
 
 fn completions(shell: &str) -> String {
-    let commands = "inspect info layers blocks convert dump validate-gml check-dgn repack-dgn strip-seed completions help";
-    let flags = "--help --version --keep-raw --codepage --max-input-bytes --max-decompressed-bytes --max-objects --planarity-tolerance --json --warnings --max-warnings --to --output-codepage --explode-inserts --units --layer --kind --model --dxf-version --width --pretty --seed --clear-seed-model --crs --lod --preserve-invalid-geometry --gml-metadata-only --tkgm-profile --keep-controls --keep-raster-template --drop-cell-definitions --model-name --timestamp-ms --application --report";
+    let commands = "inspect info layers blocks convert certify verify dump validate-gml check-dgn repack-dgn strip-seed completions help";
+    let flags = "--help --version --keep-raw --codepage --max-input-bytes --max-decompressed-bytes --max-objects --planarity-tolerance --json --warnings --max-warnings --to --output-codepage --explode-inserts --units --layer --kind --model --dxf-version --width --pretty --seed --clear-seed-model --crs --lod --preserve-invalid-geometry --gml-metadata-only --tkgm-profile --keep-controls --keep-raster-template --drop-cell-definitions --model-name --timestamp-ms --application --report --certificate --max-error --max-crossing-shift --grid --refinements";
     match shell {
         "bash" => format!(
             "_cadkit() {{ local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"; COMPREPLY=( $(compgen -W '{commands} {flags}' -- \"$cur\") ); if [[ $cur != -* ]]; then COMPREPLY+=( $(compgen -f -- \"$cur\") ); fi; }}\ncomplete -F _cadkit cadkit\n"

@@ -191,3 +191,13 @@ with copied third-party code.
 Upstream crate license files are retained in their registry packages; the
 workspace license checker audits the resolved dependency graph. Geometry contracts
 and numerical guarantees are documented in [geom/NOTES.md](geom/NOTES.md).
+
+## Planar conversion certificates
+
+`cadkit-certified` uses this repository's `cadkit-geom` data model and validation.
+Its proof checker builds on the positive-weight chord bound in `cadkit-geom/src/nurbs.rs`.
+Span extraction, grid search, deformation checks, crossing enclosures and replay were
+implemented in this repository with synthetic inputs. The CLI reuses the existing
+document readers and DXF writer. No external CAD source, SDK, drawing or new third-party
+dependency was used for the implementation. The [crate guide](../crates/cadkit-certified/README.md)
+records the mathematical argument and its limits.

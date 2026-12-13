@@ -4,6 +4,7 @@ members = ["crates/*"]
 # cadkit-py and cadkit-wasm need their own toolchains (maturin / wasm32); build them explicitly.
 default-members = [
     "crates/cadkit-geom",
+    "crates/cadkit-certified",
     "crates/cadkit-scene",
     "crates/cadkit-gpu",
     "crates/cadkit-core",
@@ -30,6 +31,7 @@ categories = ["parser-implementations", "graphics", "encoding", "science::geo"]
 
 [workspace.dependencies]
 cadkit-geom = { path = "crates/cadkit-geom", version = "0.5.8" }
+cadkit-certified = { path = "crates/cadkit-certified", version = "0.5.8" }
 cadkit-scene = { path = "crates/cadkit-scene", version = "0.5.8" }
 cadkit-gpu = { path = "crates/cadkit-gpu", version = "0.5.8" }
 i_overlay = "=9.0.0"
