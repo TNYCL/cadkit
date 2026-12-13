@@ -188,6 +188,7 @@ version = "0.5.8"
 dependencies = [
  "cadkit",
  "cadkit-certified",
+ "cadkit-restore",
  "clap",
  "serde_json",
 ]
@@ -275,6 +276,17 @@ dependencies = [
  "pyo3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cadkit-restore"
+version = "0.5.8"
+dependencies = [
+ "cadkit-certified",
+ "robust",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -750,3 +750,202 @@ fn certification_refuses_unsupported_geometry_and_existing_files() {
     assert_eq!(std::fs::read(&input).expect("source"), DXF.as_bytes());
     std::fs::remove_dir_all(dir).expect("remove test files");
 }
+
+fn certified_fixture(dir: &Path) -> [PathBuf; 3] {
+    let original = dir.join("original.dxf");
+    let edited = dir.join("edited.dxf");
+    let proof = dir.join("proof.json");
+    std::fs::write(&original, COMPRESSED_SPLINE).expect("original");
+    let export = cadkit(&[
+        "certify",
+        original.to_str().expect("source"),
+        edited.to_str().expect("edited"),
+        "--certificate",
+        proof.to_str().expect("proof"),
+    ]);
+    assert!(export.status.success(), "{}", text(&export.stderr));
+    [original, edited, proof]
+}
+
+fn restore_fixture(files: &[PathBuf; 3], options: &[&str]) -> Output {
+    let [original, edited, proof] = files;
+    let mut args = vec![
+        "restore",
+        edited.to_str().expect("edited"),
+        "--source",
+        original.to_str().expect("source"),
+        "--certificate",
+        proof.to_str().expect("proof"),
+    ];
+    args.extend_from_slice(options);
+    cadkit(&args)
+}
+
+#[test]
+fn restore_dry_run_and_modern_dxf_round_trip() {
+    let dir = temp_dir("restore-roundtrip");
+    let files = certified_fixture(&dir);
+    let original = std::fs::read(&files[0]).expect("original");
+    let edited = std::fs::read(&files[1]).expect("edited");
+    let proof = std::fs::read(&files[2]).expect("proof");
+    let dry = restore_fixture(&files, &["--dry-run"]);
+    assert!(dry.status.success(), "{}", text(&dry.stderr));
+    assert_eq!(std::fs::read_dir(&dir).expect("test directory").count(), 3);
+    let output = dir.join("result.dxf");
+    let report = dir.join("report.json");
+    let opts = [
+        "--output",
+        output.to_str().expect("result"),
+        "--report",
+        report.to_str().expect("report"),
+    ];
+    let written = restore_fixture(&files, &opts);
+    assert!(written.status.success(), "{}", text(&written.stderr));
+    assert_eq!(dry.stdout, written.stdout);
+    let summary: serde_json::Value = serde_json::from_slice(&dry.stdout).expect("report");
+    assert_eq!(summary["recovered"], 2);
+    assert_eq!(summary["scene"]["crossings"], 2);
+    assert_eq!(summary["paths"][0]["status"], "RESTORED");
+    let from_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).expect("read report")).expect("report JSON");
+    assert_eq!(from_disk, summary);
+    let doc = cadkit::read(&std::fs::read(&output).expect("output")).expect("R2018");
+    assert_eq!(doc.source.version, "AC1032");
+    assert_eq!(doc.models[0].entities[0].layer.as_deref(), Some("ARCH"));
+    let cadkit::EntityKind::Spline {
+        control_points,
+        degree,
+        knots,
+        ..
+    } = &doc.models[0].entities[0].kind
+    else {
+        panic!("missing spline")
+    };
+    assert_eq!(*degree, 2);
+    assert_eq!(control_points[3].y, 6.);
+    assert_eq!(knots[3], 1. / 256.);
+    assert!(!restore_fixture(&files, &opts).status.success());
+    std::fs::remove_file(&output).expect("remove DXF");
+    assert!(!restore_fixture(&files, &opts).status.success());
+    assert!(!output.exists());
+    assert_eq!(std::fs::read(&files[0]).expect("original"), original);
+    assert_eq!(std::fs::read(&files[1]).expect("edited"), edited);
+    assert_eq!(std::fs::read(&files[2]).expect("proof"), proof);
+    std::fs::remove_dir_all(dir).expect("clean fixture");
+}
+
+#[test]
+fn restore_retains_user_changes_and_layer_and_recovers_only_safe_paths() {
+    let dir = temp_dir("restore-edits");
+    let files = certified_fixture(&dir);
+    let mut doc = cadkit::read(&std::fs::read(&files[1]).expect("read")).expect("DXF");
+    let paths = &mut doc.models[0].entities;
+    paths[0].layer = Some("EDIT".into());
+    let cadkit::EntityKind::Polyline { vertices, .. } = &mut paths[0].kind else {
+        panic!("missing vertices")
+    };
+    vertices[4].position.y += 0.0001;
+    let changed = vertices[4].position;
+    paths.push(cadkit::Entity::line(
+        cadkit::Point3::new(2., 9., 0.),
+        cadkit::Point3::new(3., 9., 0.),
+    ));
+    std::fs::write(
+        &files[1],
+        cadkit::to_dxf(&doc, cadkit::DxfVersion::R2018).expect("encode"),
+    )
+    .expect("edit");
+    let result = dir.join("restored.dxf");
+    let written = restore_fixture(&files, &["--output", result.to_str().expect("output")]);
+    assert!(written.status.success(), "{}", text(&written.stderr));
+    let summary: serde_json::Value = serde_json::from_slice(&written.stdout).expect("report");
+    assert_eq!(summary["recovered"], 1);
+    assert_eq!(summary["paths"][0]["status"], "MODIFIED");
+    assert_eq!(summary["paths"][2]["status"], "ADDED");
+    let doc = cadkit::read(&std::fs::read(&result).expect("read")).expect("DXF");
+    assert_eq!(doc.models[0].entities[0].layer.as_deref(), Some("EDIT"));
+    let cadkit::EntityKind::Polyline { vertices, .. } = &doc.models[0].entities[0].kind else {
+        panic!("overwrote edit")
+    };
+    assert_eq!(changed, vertices[4].position);
+    std::fs::remove_dir_all(dir).expect("clean fixture");
+}
+
+#[test]
+fn restore_refuses_wrong_source_policy_proof_and_conflicting_paths() {
+    let dir = temp_dir("restore-reject");
+    let files = certified_fixture(&dir);
+    let output = dir.join("output.dxf");
+    let out = output.to_str().expect("output");
+    for options in [
+        vec![],
+        vec!["--dry-run", "--output", out],
+        vec!["--dry-run", "--report", out],
+        vec!["--output", out, "--report", out],
+        vec!["--output", out, "--max-error", "0.1"],
+        vec!["--output", files[1].to_str().expect("edited")],
+    ] {
+        assert!(
+            !restore_fixture(&files, &options).status.success(),
+            "{options:?}"
+        );
+        assert!(!output.exists());
+    }
+    std::fs::write(&files[0], COMPRESSED_SPLINE.replace("2.995", "2.996")).expect("wrong source");
+    assert!(!restore_fixture(&files, &["--output", out]).status.success());
+    std::fs::write(&files[0], COMPRESSED_SPLINE).expect("original");
+    for data in ["{", "{}", "null"] {
+        std::fs::write(&files[2], data).expect("bad proof");
+        assert!(!restore_fixture(&files, &["--output", out]).status.success());
+        assert!(!output.exists());
+    }
+    std::fs::remove_dir_all(dir).expect("clean fixture");
+}
+
+#[test]
+fn restore_joins_only_consistent_fragments_and_handles_complete_deletion() {
+    let dir = temp_dir("restore-split");
+    let files = certified_fixture(&dir);
+    let mut doc = cadkit::read(&std::fs::read(&files[1]).expect("read")).expect("DXF");
+    let first = doc.models[0].entities.remove(0);
+    let cadkit::EntityKind::Polyline { vertices, .. } = first.kind else {
+        panic!("expected polyline")
+    };
+    let mut pieces = vertices
+        .windows(2)
+        .map(|v| {
+            let mut line = cadkit::Entity::line(v[0].position, v[1].position);
+            line.layer = Some("SPLIT".into());
+            line
+        })
+        .collect::<Vec<_>>();
+    pieces.reverse();
+    let dry_run = |doc: &cadkit::Document| -> serde_json::Value {
+        std::fs::write(
+            &files[1],
+            cadkit::to_dxf(doc, cadkit::DxfVersion::R12).expect("encode"),
+        )
+        .expect("edited drawing");
+        let dry = restore_fixture(&files, &["--dry-run"]);
+        assert!(dry.status.success(), "{}", text(&dry.stderr));
+        serde_json::from_slice(&dry.stdout).expect("report")
+    };
+    doc.models[0].entities = pieces;
+    let report = dry_run(&doc);
+    assert_eq!(report["recovered"], 1);
+    assert_eq!(report["paths"][0]["status"], "RESEGMENTED");
+    assert_eq!(report["paths"][1]["status"], "DELETED");
+    doc.models[0].entities[2].layer = Some("OTHER".into());
+    assert_eq!(dry_run(&doc)["recovered"], 0);
+    doc.models[0].entities.clear();
+    let report = dry_run(&doc);
+    assert_eq!(report["recovered"], 0);
+    assert!(
+        report["paths"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|p| p["status"] == "DELETED")
+    );
+    std::fs::remove_dir_all(dir).expect("clean fixture");
+}

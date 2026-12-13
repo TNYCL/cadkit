@@ -66,7 +66,7 @@ against `ReadOptions::limits` before allocating, recoverable problems become war
 ## Fuzzing
 
 Fuzz targets live in `fuzz/` (cargo-fuzz, excluded from the workspace). They include
-`read_any`, `dgn`, `dgn_write`, `gml`, `dwg`, `dxf`, `dxf_roundtrip`, `svg` and `certified`.
+`read_any`, `dgn`, `dgn_write`, `gml`, `dwg`, `dxf`, `dxf_roundtrip`, `svg`, `certified` and `restore`.
 The last target tests arbitrary JSON and mutations of a built-in synthetic certificate.
 libFuzzer needs a nightly toolchain and works on Linux and
 macOS; on Windows the sanitizer runtime is usually missing, so use WSL or rely on CI.

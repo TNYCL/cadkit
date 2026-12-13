@@ -192,7 +192,18 @@ The last command builds a synthetic DXF in a temporary directory with 64 rotated
 translated rational quadratics and their finite cutting lines. It runs both CLI
 commands with a 0.01 displacement limit, solves the 128 roots using 75-digit decimal
 arithmetic, and independently intersects the rounded segments. It checks the reported
-directions, enclosures and displacement bounds. The script uses Python's standard library.
+directions, enclosures and displacement bounds. It also checks 128 roots after
+rotation, reordering and selective traversal reversal with `cadkit restore`.
+The script uses Python's standard library.
+
+## Reusing the checker
+
+`verified_vertices` reconstructs the certified grid paths from a checked witness
+and an independent original. `check_correspondence` checks a prescribed span
+partition against straight coordinates in a common Cartesian frame without a grid
+requirement. [cadkit-restore](https://github.com/TNYCL/cadkit/blob/main/crates/cadkit-restore/README.md)
+uses both operations to evaluate analytic recovery after edits. To check a separate
+R12 file against its witness, continue to use `verify`.
 
 ## License
 

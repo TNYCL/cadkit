@@ -22,6 +22,9 @@ cadkit convert plan.dxf plan.svg --width 1200
 cadkit convert plan.dxf plan.json --pretty
 cadkit certify source.dxf rounded.dxf --certificate proof.json --max-crossing-shift 0.01
 cadkit verify source.dxf rounded.dxf --certificate proof.json --max-crossing-shift 0.01
+cadkit restore edited.dxf --source source.dxf --certificate proof.json --max-crossing-shift 0.01 --dry-run
+cadkit restore edited.dxf --source source.dxf --certificate proof.json --max-crossing-shift 0.01 \
+    --output restored.dxf --report decisions.json
 cadkit convert plan.dxf plan.dgn --seed blank.dgn
 cadkit convert surfaces.dxf model.gml --crs "YOUR_EXPLICIT_CRS" --lod 1
 cadkit validate-gml model.gml
@@ -45,6 +48,15 @@ line, may move within the bound. `--max-crossing-shift` adds an independent disp
 limit for every crossing. Without it, only crossing incidence, sign and order are required.
 **The JSON file contains the source coordinates.** The proof covers decoded geometry only.
 See [proof rules and limits](https://github.com/TNYCL/cadkit/blob/main/crates/cadkit-certified/README.md).
+
+`restore` takes a straight-edge edited DXF in the original units, the independent
+original and the certificate with the same precision options. It checks whole-path
+matches and verifies proposed replacements against the edited scene. Both modes
+read back the proposed R2018 DXF and print JSON. `--dry-run` creates no files.
+`--output` and the optional `--report` require new paths. Check `recovered`,
+`conflicts` and the path decisions even on exit 0. A null `scene` means no
+replacement was made and the scene could not be certified.
+See [matching rules and limits](https://github.com/TNYCL/cadkit/blob/main/crates/cadkit-restore/README.md).
 
 `check-dgn` prints the structural report of a DGN V8 file (`cadkit_dgn::check_structure`)
 as JSON and exits 1 when it holds warnings; it reports the container and pages, not

@@ -42,6 +42,16 @@ describe the interval, incidence and crossing tests. The CLI owns the adapter fr
 decoded drawing to these paths and re-reads R12 output before writing. No format crate
 or facade depends on the certification crate.
 
+`cadkit-restore` builds on `cadkit-certified` and the workspace's `robust` orientation
+predicate. It reconstructs verified grid paths, matches directed traces and checks
+the complete proposed scene against the edits. Replacements use an explicit span
+correspondence in the edited frame. An unresolved check withdraws proposals while
+preserving the corresponding edits. The CLI owns DXF styles, join restrictions
+and R2018 serialization with read-back. The facade, format readers and ordinary
+conversion path have no dependency on the restoration crate.
+[Restoration rules and limits](../crates/cadkit-restore/README.md) describe the
+match model and the distinction between geometry and edit history.
+
 ## Scene and rendering
 
 ```text
@@ -186,7 +196,8 @@ options the output is unchanged.
 ## Bindings
 
 - **cadkit-cli**: `inspect`, `info`, `layers`, `blocks`, `dump`, `certify` and `verify`
-  (planar R12 conversion with a JSON witness), `convert` (JSON, SVG, DXF,
+  (planar R12 conversion with a JSON witness), `restore` (selective recovery into
+  a new R2018 DXF), `convert` (JSON, SVG, DXF,
   seed-based DGN, CityGML), `validate-gml`, `check-dgn` (the `StructureReport` as JSON, exit 1
   on warnings), `repack-dgn`, `strip-seed` (`StripSeedOptions` as flags, `--report`) and
   `completions`.
