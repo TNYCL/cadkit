@@ -189,6 +189,9 @@ fn frame(m: Placement) -> Placement {
 
 impl Choice {
     fn resolve(&self, source: &Curve, common: Option<Placement>) -> Option<Placement> {
+        if self.status == Status::Ambiguous {
+            return None;
+        }
         let Some(other) = self.alternate else {
             return Some(self.placement);
         };
@@ -234,6 +237,9 @@ fn candidate(
             if let Some(placement) = motion::fit(&ordered, after, reversed, anchored, budget)? {
                 if reduced && trace(&placement.placed(grid)) != track.simple {
                     continue;
+                }
+                if motion::ambiguous(placement, &ordered, after, budget)? {
+                    return Ok(Some((placement, None, Status::Ambiguous)));
                 }
                 let status = if reduced || track.members.len() > 1 {
                     Status::Resegmented
@@ -320,7 +326,7 @@ impl Assignment {
             let track = at(tracks, choice.track)?;
             if *at(&owned, i)? > 1 || track.members.iter().any(|&m| used.get(m) != Some(&1)) {
                 *entry = None;
-            } else if choice.alternate.is_none() {
+            } else if choice.alternate.is_none() && choice.status != Status::Ambiguous {
                 let m = frame(choice.placement);
                 mixed |= common.is_some_and(|other| other != m);
                 common = Some(m);

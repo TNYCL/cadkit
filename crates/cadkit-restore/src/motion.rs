@@ -111,12 +111,83 @@ fn translate(
             translation: delta,
             ..rotation
         };
-        budget.spend(before.len())?;
-        if pairs().all(|(&u, &v)| placement.apply(u) == v) {
+        let mut exact = true;
+        for (&u, &v) in pairs() {
+            budget.spend(1)?;
+            if placement.apply(u) != v {
+                exact = false;
+                break;
+            }
+        }
+        if exact {
             return Ok(Some(placement));
         }
     }
     Ok(None)
+}
+
+fn nearby_angles(angle: f64) -> impl Iterator<Item = f64> {
+    let turn = std::f64::consts::TAU.copysign(angle);
+    [angle, angle - turn, angle + turn]
+        .into_iter()
+        .flat_map(|center| {
+            let (mut lo, mut hi) = (center, center);
+            std::iter::once(center).chain((0..16).flat_map(move |_| {
+                lo = lo.next_down();
+                hi = hi.next_up();
+                [lo, hi]
+            }))
+        })
+}
+
+pub(crate) fn ambiguous(
+    m: Placement,
+    before: &[Point2],
+    after: &[Point2],
+    budget: &mut Budget,
+) -> Result<bool> {
+    // Ötelemenin her sıfırdan farklı bileşeni en az iki köşede görülebilmeli.
+    let mut x = 0;
+    let mut y = 0;
+    if m.translation != Point2::new(0., 0.) {
+        let rotation = Placement::new(m.cos, m.sin, false);
+        for (&a, &b) in before.iter().zip(after) {
+            budget.spend(1)?;
+            let p = rotation.apply(a);
+            x += usize::from(p.x != b.x);
+            y += usize::from(p.y != b.y);
+        }
+        if (m.translation.x != 0. && x < 2) || (m.translation.y != 0. && y < 2) {
+            return Ok(true);
+        }
+    }
+    if before.len() < 3 || m.cos == 0. || m.sin == 0. {
+        return Ok(false);
+    }
+    // Bir komşu açı yalnız tek köşede farklı iz bırakıyorsa, bu fark gerçek bir
+    // düzenleme de olabilir. Diğer köşeler bu iki açıklamayı ayırt edemez.
+    for theta in nearby_angles(m.sin.atan2(m.cos)) {
+        budget.spend(1)?;
+        let (sin, cos) = theta.sin_cos();
+        let other = Placement { sin, cos, ..m };
+        if other == m {
+            continue;
+        }
+        let mut changes = 0;
+        for (&a, &b) in before.iter().zip(after) {
+            budget.spend(1)?;
+            if other.apply(a) != b {
+                changes += 1;
+                if changes == 2 {
+                    break;
+                }
+            }
+        }
+        if changes == 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn rotated(
@@ -145,11 +216,23 @@ fn rotated(
     // Bileşenleri bağımsız yuvarlamak, tek basamaklık bir düzenlemeyi ölçeklemeyle
     // gizleyebilir. Tek bir açı kullan. Eksenlere ayırt edilemeyecek kadar yakın
     // dönüşler için yalnız yukarıdaki tam çeyrek dönüşleri kabul et.
-    let (sin, cos) = cross.atan2(dot).sin_cos();
-    if cos.abs() >= 1. || sin.abs() >= 1. || cos == 0. || sin == 0. {
+    let angle = cross.atan2(dot);
+    if (dot / norm).abs() >= 1. || (cross / norm).abs() >= 1. {
         return Ok(None);
     }
-    translate(Placement::new(cos, sin, reversed), before, after, budget)
+    // Uçlar arasındaki fark, ötelemeden sonra yönün son bitlerini kaybedebilir.
+    // Komşu açıların tamamında tek döndürme ve tam ikili koordinat tekrarı şart.
+    for theta in nearby_angles(angle) {
+        budget.spend(1)?;
+        let (sin, cos) = theta.sin_cos();
+        if cos.abs() < 1.
+            && sin.abs() < 1.
+            && let Some(m) = translate(Placement::new(cos, sin, reversed), before, after, budget)?
+        {
+            return Ok(Some(m));
+        }
+    }
+    Ok(None)
 }
 
 /// The inputs have the same vertex count and are already in corresponding order.

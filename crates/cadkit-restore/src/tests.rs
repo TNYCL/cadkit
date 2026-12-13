@@ -297,6 +297,10 @@ fn indistinguishable_sources_and_duplicate_edits_are_never_assigned_by_order() {
             .all(|p| p.status == Status::Ambiguous)
     );
     assert!(result.report.scene.is_none());
+    let json = serde_json::to_value(&result.report).unwrap();
+    assert!(json["scene"].is_null());
+    assert_eq!(json["conflicts"][0]["reason"], "UNRESOLVED_CONTACT");
+    assert_eq!(json["recovered"], 0);
 }
 
 #[test]
@@ -466,4 +470,56 @@ fn full_path_limit_of_moved_segments_fits_the_matching_budget() {
     let result = restore(&source, &edited, &proof, policy).unwrap();
     assert_eq!(result.report.recovered, MAX_PATHS);
     assert_eq!(result.curves, edited);
+}
+
+#[test]
+fn oblique_rotations_with_and_without_translation() {
+    let source = [rational(0)];
+    let certified = export(&source);
+    let points = &certified.polylines[0];
+    for i in 1..=90 {
+        let (sin, cos) = (i as f64 * 0.067).sin_cos();
+        let translation = if i % 2 == 0 { P(17., -19.) } else { P(0., 0.) };
+        let m = Placement {
+            cos,
+            sin,
+            translation,
+            reversed: false,
+        };
+        let clean = m.placed(points);
+        let result = restored(
+            &source,
+            &[Curve::Polyline(clean.clone())],
+            &certified.certificate,
+        );
+        if i % 2 == 1 {
+            assert_eq!(result.report.recovered, 1, "angle {i}");
+        } else if result.report.recovered == 0 {
+            assert_eq!(
+                result.report.paths[0].status,
+                Status::Ambiguous,
+                "angle {i}"
+            );
+            assert_eq!(result.curves, [Curve::Polyline(clean.clone())]);
+        }
+        for j in 0..clean.len() {
+            for axis in [0, 1] {
+                let mut changed = clean.clone();
+                let v = if axis == 0 {
+                    &mut changed[j].x
+                } else {
+                    &mut changed[j].y
+                };
+                *v = v.next_up();
+                let edited = [Curve::Polyline(changed)];
+                let result = restored(&source, &edited, &certified.certificate);
+                assert_eq!(
+                    result.report.recovered, 0,
+                    "angle {i} vertex {j}, axis {axis}, expected {m:?}, found {:?}",
+                    result.report.paths[0]
+                );
+                assert_eq!(result.curves, edited);
+            }
+        }
+    }
 }

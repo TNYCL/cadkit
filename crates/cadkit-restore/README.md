@@ -87,6 +87,12 @@ are zero-based. A report row may reference several fragments or no output at all
    never used as an edit tolerance. Only forward collinear interior points may be
    omitted, using the robust orientation predicate within a safe exponent range.
    Joining requires exact directed endpoints and an unbranched maximal open chain.
+   Quarter turns use exact axis permutations. For other rotations the search tries
+   the estimated angle and its two one-turn equivalents, each with up to 16 adjacent
+   binary64 values on either side. It computes sine and cosine together. If a nearby
+   angle with the same translation reproduces all but one vertex of a trace with
+   at least three vertices, recovery is withheld as ambiguous. Nonzero translation
+   components must each be observable at two or more vertices.
 3. **Assignment.** A candidate must uniquely claim its source and every edited
    fragment. A symmetric path can admit two orientations. If they give different
    analytic geometry, a choice requires exactly one orientation consistent with
@@ -131,7 +137,9 @@ python scripts/check-certified.py target/release/cadkit
 
 The longer test pairs 50,000 placements of 100 rational quadratic paths with
 50,000 single-coordinate edits. Each edit moves one grid step or one representable
-binary64 value. The Python check independently reads ASCII DXF groups and solves
+binary64 value. A separate study exercises 90 oblique rotations, both with and
+without translation, and changes individual coordinates by one binary64 step.
+The Python check independently reads ASCII DXF groups and solves
 128 crossings of 64 restored rational quadratics using 75-digit decimal arithmetic.
 All inputs are synthetic. External application acceptance requires separate testing.
 

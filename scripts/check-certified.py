@@ -147,10 +147,12 @@ def check_restoration(binary: Path, source: Path, witness: Path, proof: dict,
         start, end = (line[10][0], line[20][0]), (line[11][0], line[21][0])
         before, guide = original[2 * i:2 * i + 2]
         reference = [(-y, x) for x, y in zip(before[10], before[20], strict=True)]
+        knots = before[40]
         if i % 2 == 0:
             reference.reverse()
-        if controls != reference or spline[41] != before[41]:
-            raise ValueError(f"restored control or weight mismatch at pair {i}")
+            knots = [-value for value in reversed(knots)]
+        if controls != reference or spline[41] != before[41] or spline[40] != knots:
+            raise ValueError(f"restored control, weight or knot mismatch at pair {i}")
         if start != (-guide[20][0], guide[10][0]) or end != (-guide[21][0], guide[11][0]):
             raise ValueError(f"restored line mismatch at pair {i}")
         # Ters parametrizasyondaki işlemlerin sırasını eşitle. Son basamağı da karşılaştır.
