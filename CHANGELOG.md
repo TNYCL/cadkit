@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-13
+
 ### Added
 
 - `cadkit-certified` searches decimal grids for planar lines, polylines and clamped
@@ -839,7 +841,8 @@ Fixed during development, before this first release:
 - No automatic TKGM/CityMax building inference or receiving-system acceptance.
 - DWG R13 (AC1012) is untested; entity coverage of all readers is still growing.
 
-[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/TNYCL/cadkit/compare/v0.5.9...HEAD
+[0.5.9]: https://github.com/TNYCL/cadkit/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/TNYCL/cadkit/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/TNYCL/cadkit/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/TNYCL/cadkit/compare/v0.5.5...v0.5.6
