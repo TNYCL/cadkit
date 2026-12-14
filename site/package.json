@@ -27,8 +27,8 @@
 	"dependencies": {
 		"@astrojs/sitemap": "3.7.5",
 		"@astrojs/starlight": "0.43.1",
-		"@fontsource-variable/archivo": "5.3.0",
-		"@fontsource-variable/jetbrains-mono": "5.3.0",
+		"@fontsource-variable/archivo": "5.3.1",
+		"@fontsource-variable/jetbrains-mono": "5.3.1",
 		"astro": "7.4.12",
 		"cadkit-wasm": "0.5.4"
 	},
